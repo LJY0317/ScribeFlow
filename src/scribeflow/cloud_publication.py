@@ -100,14 +100,12 @@ def pending_state(document: dict | None, *, now=None) -> str | None:
         return None
     fields = document.get("fields", {})
     state = fields.get("state", {}).get("stringValue")
-    if state == "done":
-        return state
     try:
         if int(fields["expires_unix"]["integerValue"]) <= (time.time() if now is None else now):
             return "expired"
     except (KeyError, TypeError, ValueError):
-        return "uncertain"
-    return state if state in ("ready", "attempting", "uncertain", "inference_started") else "uncertain"
+        return "expired"
+    return state if state in ("ready", "attempting", "uncertain", "inference_started", "done") else "uncertain"
 
 
 def pending_result(state: str, output_format: str | None = None, *, error_code: str | None = None) -> dict:

@@ -32,6 +32,15 @@ UNKNOWN_SUBMISSION_RETRY_SECONDS = 2 * 60 * 60
 CLAIM_RETENTION_DAYS = 7
 
 
+def _unexpired_receipt(fields: dict, now: float | None = None) -> bool:
+    """TTL deletion is asynchronous; never return an expired stored result."""
+    try:
+        expiry = datetime.fromisoformat(fields["expires_at"]["timestampValue"].replace("Z", "+00:00"))
+        return expiry.tzinfo is not None and expiry.timestamp() > (time.time() if now is None else now)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def _starting_document(now: int, owner: str = "", output_format: str = "txt") -> dict:
     # The retention period is much longer than the Cloud Run task's 45-minute limit.
     expires = (
@@ -137,6 +146,8 @@ class FirestoreJobClaims:
         if not document:
             return None
         fields = document["fields"]
+        if not _unexpired_receipt(fields):
+            return None
         return fields["owner"]["stringValue"], json.loads(fields["result"]["stringValue"])
 
     def owns_operation(self, owner: str, operation: str) -> bool:
@@ -146,7 +157,7 @@ class FirestoreJobClaims:
             "POST", self.documents_url + ":runQuery", timeout=20,
             json={"structuredQuery": {
                 "from": [{"collectionId": COLLECTION}],
-                "select": {"fields": [{"fieldPath": "owner"}]},
+                "select": {"fields": [{"fieldPath": "owner"}, {"fieldPath": "expires_at"}]},
                 "where": {"fieldFilter": {
                     "field": {"fieldPath": "operation"}, "op": "EQUAL",
                     "value": {"stringValue": operation},
@@ -157,6 +168,7 @@ class FirestoreJobClaims:
         response.raise_for_status()
         return any(
             result.get("document", {}).get("fields", {}).get("owner", {}).get("stringValue") == owner
+            and _unexpired_receipt(result.get("document", {}).get("fields", {}))
             for result in response.json()
         )
 

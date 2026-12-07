@@ -2,6 +2,7 @@
 
 import json
 import importlib.util
+import shutil
 from unittest.mock import patch
 import os
 import subprocess
@@ -18,6 +19,10 @@ class CloudDeploymentTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        self.scripts = self.root / "scripts"
+        shutil.copytree(SCRIPTS, self.scripts)
+        self.release_status = self.scripts / "cloud-release-status.json"
+        self.release_status.write_text(json.dumps({"production_ready": True, "blockers": []}))
         self.calls = self.root / "calls"
         self.service = {
             "metadata": {"name": "scribeflow-mcp", "labels": {"cloud.googleapis.com/location": "asia-northeast3"}},
@@ -110,10 +115,28 @@ esac
         })
         env.update(overrides)
         self.calls.unlink(missing_ok=True)
-        result = subprocess.run(["bash", str(SCRIPTS / script), *args],
+        result = subprocess.run(["bash", str(self.scripts / script), *args],
                                 env=env, capture_output=True, text=True, timeout=20)
         calls = self.calls.read_text().splitlines() if self.calls.exists() else []
         return result, calls
+
+    def test_incomplete_release_blocks_production_writes_but_not_dry_run(self):
+        self.release_status.write_text(json.dumps({"production_ready": False, "blockers": ["unverified transfer"]}))
+        for script in ("update-cloud-run.sh", "deploy-cloud-run.sh"):
+            result, calls = self.run_script(script)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Production release blocked", result.stderr)
+            self.assertFalse(any(" update " in c or " deploy " in c or "services enable" in c for c in calls))
+        result, calls = self.run_script("update-cloud-run.sh", "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any(" update " in c or " deploy " in c for c in calls))
+
+    def test_missing_release_status_fails_closed(self):
+        self.release_status.unlink()
+        result, calls = self.run_script("deploy-cloud-run.sh")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing or invalid", result.stderr)
+        self.assertEqual(calls, [])
 
     def test_default_updates_only_images_at_existing_regions(self):
         result, calls = self.run_script()

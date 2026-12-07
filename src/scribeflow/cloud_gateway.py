@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import logging
 import os
 from typing import Literal
@@ -113,6 +114,18 @@ def _oauth_store(project: str):
     return store
 
 
+def _oauth_namespace(client_id: str, origin: str) -> str:
+    identity = json.dumps([client_id, origin], separators=(",", ":")).encode("utf-8")
+    return "sf-oauth-v2-" + hashlib.sha256(identity).hexdigest()
+
+
+def _isolate_oauth_store(store, client_id: str, origin: str):
+    # Keep existing collection names and TTL policies, but isolate credentials
+    # and registrations across different upstream OAuth clients and origins.
+    from key_value.aio.wrappers.prefix_keys import PrefixKeysWrapper
+    return PrefixKeysWrapper(key_value=store, prefix=_oauth_namespace(client_id, origin))
+
+
 def create_server():
     from cryptography.fernet import Fernet
     from fastmcp import FastMCP
@@ -134,7 +147,8 @@ def create_server():
     seed = os.environ["SCRIBEFLOW_OAUTH_SEED"]
     if not origin.startswith("https://") or not owner_email or len(seed) < 40:
         raise ValueError("Google OAuth configuration is incomplete")
-    material = seed.encode("utf-8")
+    material = hashlib.sha256(b"scribeflow-oauth-v2:\x00" + seed.encode("utf-8") + b"\x00"
+                              + _oauth_namespace(client_id, origin).encode("ascii")).digest()
     jwt_key = hashlib.sha256(b"scribeflow-jwt-v1:" + material).digest()
     fernet_key = base64.urlsafe_b64encode(
         hashlib.sha256(b"scribeflow-storage-v1:" + material).digest()
@@ -150,7 +164,7 @@ def create_server():
     else:
         oauth_store = _oauth_store(os.environ["GOOGLE_CLOUD_PROJECT"])
     store = FernetEncryptionWrapper(
-        key_value=oauth_store,
+        key_value=_isolate_oauth_store(oauth_store, client_id, origin),
         fernet=Fernet(fernet_key),
     )
     required_scopes = ["openid", _GOOGLE_EMAIL, DRIVE_READONLY_SCOPE if probe_only else DRIVE_SCOPE]

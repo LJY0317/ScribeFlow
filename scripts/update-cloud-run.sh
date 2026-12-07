@@ -29,6 +29,7 @@ if "$dry_run"; then
   exit 0
 fi
 
+python3 "$(dirname "$0")/cloud-run-resources.py" release-gate
 gcloud run jobs update "$job" --image "$IMAGE" \
   --project="$GCP_PROJECT" --region="$worker_region"
 gcloud run services update "$service" --image "$IMAGE" \

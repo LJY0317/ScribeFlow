@@ -122,6 +122,15 @@ class PublicationCheckpointTests(unittest.TestCase):
             self.assertTrue(resume_publication(self.store, self.execution, self.owner, object())["ok"])
             self.assertTrue(publish.call_args.kwargs["verify_only"])
 
+    def test_completed_receipt_expires_even_if_firestore_has_not_deleted_it(self):
+        with patch("scribeflow.cloud_publication.publish_prepared", return_value=self.result) as publish:
+            self.assertTrue(publish_with_checkpoint(self.store, self.execution, self.owner, object(), self.draft)["ok"])
+            self.now += 7 * 86400 + 1
+            result = resume_publication(self.store, self.execution, self.owner, object())
+            self.assertEqual(result["status"], "publication_expired")
+            self.assertNotIn("transcript_file_id", result)
+            publish.assert_called_once()
+
     def test_inference_marker_without_text_never_restarts_inference_or_writes(self):
         with patch("scribeflow.cloud_publication.publish_prepared") as publish:
             result = resume_publication(self.store, self.execution, self.owner, object())

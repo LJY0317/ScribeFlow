@@ -48,6 +48,26 @@ class CloudGatewayTests(unittest.TestCase):
             self.assertNotIn("delete_at", adapter.dump_dict(ManagedEntry(value={"active": True})))
             store.assert_called_once()
 
+    def test_oauth_store_isolated_by_client_and_origin_across_instances(self):
+        from key_value.aio.stores.memory import MemoryStore
+        from scribeflow.cloud_gateway import _isolate_oauth_store
+
+        async def check():
+            storage = MemoryStore()
+            origin = "https://example.test"
+            a = _isolate_oauth_store(storage, "client-a", origin)
+            b = _isolate_oauth_store(storage, "client-b", origin)
+            other_host = _isolate_oauth_store(storage, "client-a", "https://other.test")
+            await storage.put("grant", {"token": "legacy"}, collection="mcp-upstream-tokens")
+            self.assertIsNone(await a.get("grant", collection="mcp-upstream-tokens"))
+            await a.put("grant", {"token": "synthetic-a"}, collection="mcp-upstream-tokens", ttl=60)
+            self.assertIsNone(await b.get("grant", collection="mcp-upstream-tokens"))
+            self.assertIsNone(await other_host.get("grant", collection="mcp-upstream-tokens"))
+            restarted = _isolate_oauth_store(storage, "client-a", origin)
+            self.assertEqual(await restarted.get("grant", collection="mcp-upstream-tokens"), {"token": "synthetic-a"})
+            self.assertEqual(await storage.get("grant", collection="mcp-upstream-tokens"), {"token": "legacy"})
+        asyncio.run(check())
+
     def test_google_form_is_forwarded_to_real_host_elicitation_and_fails_closed(self):
         from unittest.mock import AsyncMock
         from scribeflow.cloud_gateway import _host_approval_handler

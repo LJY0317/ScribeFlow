@@ -5,11 +5,23 @@ import os
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 SERVICE = "scribeflow-mcp"
 JOB = "scribeflow-transcribe"
 REPOSITORY = "scribeflow"
 PROJECT = os.environ["GCP_PROJECT"]
+
+
+def release_gate():
+    """Do not allow an incomplete migration candidate to mutate production."""
+    try:
+        status = json.loads(Path(__file__).with_name("cloud-release-status.json").read_text())
+    except (OSError, ValueError):
+        sys.exit("Production release status is missing or invalid; no deployment allowed.")
+    if (not isinstance(status, dict) or status.get("production_ready") is not True
+            or status.get("blockers") != []):
+        sys.exit("Production release blocked: verify all migration release conditions before deploying.")
 
 
 def query(*args):
@@ -178,7 +190,9 @@ def prune(apply=False):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["target"]:
+    if sys.argv[1:] == ["release-gate"]:
+        release_gate()
+    elif sys.argv[1:] == ["target"]:
         target()
     elif sys.argv[1:] == ["inventory"]:
         inventory()
@@ -187,4 +201,4 @@ if __name__ == "__main__":
     elif sys.argv[1:] in (["prune"], ["prune", "--apply"]):
         prune("--apply" in sys.argv)
     else:
-        sys.exit("Usage: cloud-run-resources.py target|inventory|retention|prune [--apply]")
+        sys.exit("Usage: cloud-run-resources.py release-gate|target|inventory|retention|prune [--apply]")

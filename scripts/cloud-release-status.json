@@ -1,0 +1,9 @@
+{
+  "production_ready": false,
+  "blockers": [
+    "Official remote large-file transfer with safe, verified authorization",
+    "Live publication and approval recovery with the production OAuth grant",
+    "Connection revocation and user-data cleanup verification",
+    "Verified rollout and rollback procedure"
+  ]
+}

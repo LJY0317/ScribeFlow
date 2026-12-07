@@ -10,6 +10,7 @@ case "${1:-}" in
   *) echo "Usage: $0 [--reconfigure]" >&2; exit 2 ;;
 esac
 : "${GCP_PROJECT:?Set GCP_PROJECT}"
+python3 "$(dirname "$0")/cloud-run-resources.py" release-gate
 # Run must be enabled before discovery in a new project.
 gcloud services enable run.googleapis.com --project "$GCP_PROJECT"
 if ! "$reconfigure"; then

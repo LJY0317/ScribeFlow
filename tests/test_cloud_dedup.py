@@ -203,7 +203,7 @@ class DeduplicationTests(unittest.TestCase):
         self.assertEqual(status["result"], "publication_pending")
         self.assertNotIn("encrypted-private-data", str(status))
         self.claims.pending["execution-a"] = {"fields": {"owner": {"stringValue": "google-a"},
-            "state": {"stringValue": "done"}, "result": {"stringValue": '{"status":"created","transcript_file_id":"output-id"}'}}}
+            "state": {"stringValue": "done"}, "expires_unix": {"integerValue": "4102444800"}, "result": {"stringValue": '{"status":"created","transcript_file_id":"output-id"}'}}}
         self.assertEqual(self.jobs.status(OPERATION, owner="google-a")["result"], "created")
 
     def test_marker_without_receipt_blocks_paid_retry_and_hides_other_owner(self):
@@ -389,6 +389,18 @@ class FirestoreRestClaimsTests(unittest.TestCase):
         self.assertIn("expires_at", fields)
         self.session.request.return_value = self.response(200, {"fields": fields})
         self.assertEqual(self.claims.read_result("execution-a"), ("owner-a", receipt))
+
+    def test_expired_or_invalid_receipt_never_returned_before_native_ttl(self):
+        fields = {"owner": {"stringValue": "owner-a"}, "result": {"stringValue": '{"transcript_file_id":"private-id"}'}}
+        for expiry in ({}, {"timestampValue": "invalid"}, {"timestampValue": "2000-01-01T00:00:00Z"}):
+            fields["expires_at"] = expiry
+            self.session.request.return_value = self.response(200, {"fields": fields})
+            self.assertIsNone(self.claims.read_result("execution-a"))
+            self.session.request.return_value = self.response(200, [{"document": {"fields": fields}}])
+            self.assertFalse(self.claims.owns_operation("owner-a", OPERATION))
+        fields["expires_at"] = {"timestampValue": "2099-01-01T00:00:00Z"}
+        self.session.request.return_value = self.response(200, [{"document": {"fields": fields}}])
+        self.assertTrue(self.claims.owns_operation("owner-a", OPERATION))
 
 if __name__ == "__main__":
     unittest.main()
