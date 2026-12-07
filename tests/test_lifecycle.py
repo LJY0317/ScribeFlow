@@ -193,7 +193,7 @@ class CloudTemporaryStorageTests(unittest.TestCase):
                         "SCRIBEFLOW_PROMPT": "",
                     }):
                         with patch(
-                            "scribeflow.cloud_worker.tempfile.TemporaryDirectory",
+                            "scribeflow.cloud_storage.tempfile.TemporaryDirectory",
                             side_effect=capture_temporary_dir,
                         ):
                             with patch(

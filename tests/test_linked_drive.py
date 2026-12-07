@@ -60,19 +60,18 @@ class LinkedDriveTests(unittest.TestCase):
         self.assertEqual(result["download_blocker"], "mcp_size_limit")
         client.return_value.download_to.assert_not_called()
 
-    def test_remote_cli_preflight_only_accepts_reviewed_size(self):
-        from scribeflow.cloud_transfer import MAX_CLOUD_AUDIO_BYTES
+    def test_remote_cli_preflight_defers_capacity_check_to_worker(self):
         from scribeflow.linked_drive import check_file
         credential = DriveCredential("synthetic", int(time.time()) + 3600)
         with patch("scribeflow.linked_drive.DriveMCP") as client:
-            for size, permitted in ((68_470_744, True), (MAX_CLOUD_AUDIO_BYTES, True),
-                                    (MAX_CLOUD_AUDIO_BYTES + 1, False), (0, False)):
+            for size, permitted in ((68_470_744, True), (768 * 1024**2, True),
+                                    (10 * 1024**3, True), (0, False)):
                 client.return_value.metadata.return_value = {"id": FILE_ID, "title": "sample.m4a", "fileSize": str(size)}
-                result = check_file(credential, FILE_ID, max_audio_bytes=MAX_CLOUD_AUDIO_BYTES)
+                result = check_file(credential, FILE_ID, max_audio_bytes=None)
                 self.assertEqual(result["can_download"], permitted)
                 self.assertFalse(result["download_verified"])
-                if size > MAX_CLOUD_AUDIO_BYTES:
-                    self.assertEqual(result["download_blocker"], "cloud_input_size_limit")
+                self.assertTrue(result["capacity_check_required"])
+                self.assertIsNone(result["download_blocker"])
             client.return_value.download_to.assert_not_called()
 
     def test_worker_uses_only_the_job_accounts_token_and_private_directory(self):

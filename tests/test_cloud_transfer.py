@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from scribeflow.cloud_transfer import (CLI_URL, MAX_CLOUD_AUDIO_BYTES, CloudWorkspaceTransfer,
+from scribeflow.cloud_transfer import (CLI_URL, CloudWorkspaceTransfer,
     _install_cli, _require_isolated_job, remote_transfer_enabled)
 from scribeflow.drive_transfer import DriveTransferError
 
@@ -75,7 +75,7 @@ class CloudTransferTests(unittest.TestCase):
                     _install_cli(self.private / "redirect")
 
     def test_full_shared_download_only_uses_synthetic_credential_and_exact_source(self):
-        with patch("scribeflow.cloud_transfer._require_isolated_job"), patch("resource.setrlimit"), patch("scribeflow.cloud_transfer._install_cli") as install:
+        with patch("scribeflow.cloud_transfer._require_isolated_job"), patch("resource.setrlimit"), patch("scribeflow.cloud_transfer._install_cli") as install, patch("scribeflow.cloud_transfer.check_source_capacity") as capacity:
             transfer = CloudWorkspaceTransfer(self.credential, self.file_id, self.private)
             def fake_install(path):
                 path.touch(mode=0o500)
@@ -111,16 +111,18 @@ class CloudTransferTests(unittest.TestCase):
                     transfer._run("drive", "get_file_metadata", "--fileId=root", "--excludeContentSnippets")
                 self.assertEqual(run.call_count, 3)
             install.assert_called_once()
+            capacity.assert_called_once_with(self.private, len(self.data))
 
     def test_invalid_binding_and_oversized_file_never_install_or_invoke_cli(self):
-        with patch("scribeflow.cloud_transfer._require_isolated_job"), patch("scribeflow.cloud_transfer._install_cli") as install:
+        with patch("scribeflow.cloud_transfer._require_isolated_job"), patch("scribeflow.cloud_transfer._install_cli") as install, patch("scribeflow.cloud_transfer.check_source_capacity", side_effect=DriveTransferError("Insufficient disk space")) as capacity:
             transfer = CloudWorkspaceTransfer(self.credential, self.file_id, self.private)
             for drive, record in ((Mock(credential=object()), self.record),
                                   (self.drive, {**self.record, "id": "another-file"}),
-                                  (self.drive, {**self.record, "fileSize": str(MAX_CLOUD_AUDIO_BYTES + 1)})):
+                                  (self.drive, {**self.record, "fileSize": str(8 * 1024**3)})):
                 with self.assertRaises(DriveTransferError):
                     transfer.download(drive, record, self.private / "audio")
             install.assert_not_called()
+            capacity.assert_called_once_with(self.private, 8 * 1024**3)
 
     def test_cli_timeout_is_content_free(self):
         with patch("scribeflow.cloud_transfer._require_isolated_job"):

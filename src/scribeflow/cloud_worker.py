@@ -6,11 +6,11 @@ import json
 import os
 import re
 import sys
-import tempfile
 from pathlib import Path
 
 from .cloud_run import normalize_language, normalize_output_format, normalize_transcription_context
 from .cloud_publication import PENDING_RESULTS, CloudPublicationStore, publish_with_checkpoint
+from .cloud_storage import job_workspace
 from .cloud_transfer import CloudWorkspaceTransfer, remote_transfer_enabled
 from .drive_mcp import DriveApprovalRequired, DriveDownloadTooLarge, DriveMCPError, DriveMCP
 from .drive_transcription import DriveTranscriptionError, transcribe_drive
@@ -55,8 +55,7 @@ def run_job() -> dict:
         raise ValueError("A connected Google account is required for a transcription job")
 
     credential = DriveCredential.open(envelope, file_id)
-    with tempfile.TemporaryDirectory(prefix="scribeflow-cloud-") as directory:
-        private = Path(directory)
+    with job_workspace() as private:
         if probe_only:
             return _verify_download(credential, file_id, private)
         previous_cache = os.environ.get("SCRIBEFLOW_CACHE_DIR")

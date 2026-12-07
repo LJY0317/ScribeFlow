@@ -17,13 +17,12 @@ import time
 import urllib.request
 from pathlib import Path
 
+from .cloud_storage import check_source_capacity
 from .drive_transfer import DriveTransferError, LocalWorkspaceTransfer
 
 CLI_URL = "https://dl.google.com/workspace-cli/linux/gwscli"
 CLI_SIZE = 11_673_751
 CLI_SHA256 = "443a4905c521df18484805fe6e789c02abf79435b4ac8fea3219eb3a3115b1d5"
-# Conservative staging ceiling for a 2 GiB memory-backed Job filesystem.
-MAX_CLOUD_AUDIO_BYTES = 256 * 1024 * 1024
 
 
 def remote_transfer_enabled() -> bool:
@@ -105,10 +104,9 @@ class CloudWorkspaceTransfer(LocalWorkspaceTransfer):
             size = int(record["fileSize"])
         except (KeyError, ValueError, TypeError):
             raise DriveTransferError("Missing source size") from None
-        if not 0 < size <= MAX_CLOUD_AUDIO_BYTES:
-            raise DriveTransferError("Recording exceeds the reviewed Cloud Run input size limit")
         if not destination.resolve().is_relative_to(self.private):
             raise DriveTransferError("Download destination is outside the private job directory")
+        check_source_capacity(self.private, size)
         if not self._installed:
             # Disable core dumps before handling a credential in a child process.
             import resource

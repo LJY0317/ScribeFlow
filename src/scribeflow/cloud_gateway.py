@@ -13,7 +13,7 @@ from fastmcp import Context
 
 from .cloud_dedup import DeduplicatingCloudRunJobs, FirestoreJobClaims
 from .cloud_run import _FILE_ID, CloudRunJobs, CloudRunTarget
-from .cloud_transfer import MAX_CLOUD_AUDIO_BYTES, remote_transfer_enabled
+from .cloud_transfer import remote_transfer_enabled
 from .cloud_publication import CloudPublicationStore, approval_prompt, approval_reply, resume_publication
 from .drive_mcp import DriveApprovalChallenge, DriveMCP, PROTOCOL_VERSION
 from mcp.types import InputRequiredResult
@@ -195,7 +195,7 @@ def create_server():
     )
     # Keep the existing direct-MCP limit until a dedicated staging Job has
     # passed real authentication and transfer validation. Enable both together.
-    transfer_options = {"max_audio_bytes": MAX_CLOUD_AUDIO_BYTES} if remote_transfer_enabled() else {}
+    transfer_options = {"max_audio_bytes": None} if remote_transfer_enabled() else {}
 
     def credential_for(token):
         return DriveCredential.from_connection(token, read_only=True) if probe_only else DriveCredential.from_connection(token)
@@ -263,7 +263,7 @@ def create_server():
         if file.get("download_blocker") == "mcp_size_limit":
             raise ValueError("Google Drive MCP direct download is limited to 10 MB; large-file transfer is not yet validated")
         if file.get("download_blocker") == "cloud_input_size_limit":
-            raise ValueError("Recording exceeds the reviewed 256 MiB Cloud Run input size limit")
+            raise ValueError("Recording exceeds the configured Cloud Run input size limit")
         if not file["can_download"]:
             raise PermissionError("The connected account must be able to read the audio")
         if os.path.splitext(file["name"])[1].lower() not in SUPPORTED_AUDIO_SUFFIXES:
