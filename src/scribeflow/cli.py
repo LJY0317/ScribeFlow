@@ -59,6 +59,7 @@ def main(argv: list[str] | None = None) -> int:
     scan.add_argument("--limit", type=int, default=50)
     scan.add_argument("--json", action="store_true", help="에이전트용 JSON 출력")
     scan.add_argument("--models", action="store_true", help="기존 전사문의 모델·스냅샷과 음성 파일 ID 조회")
+    scan.add_argument("--verify", action="store_true", help="동명 전사문이 있는 원본을 --limit개까지 내려받아 SHA-256 검증 (전사 없음)")
 
     remote = sub.add_parser("connection", help="MCP 연결 계정과 Drive 파일 권한 조회 (전사하지 않음)")
     remote.add_argument("server", help="ScribeFlow의 HTTPS /mcp 주소")
@@ -142,6 +143,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("--limit는 1~1000 사이여야 합니다.")
             result = scan_drive(
                 args.folder, recursive=args.recursive, limit=args.limit, include_models=args.models,
+                verify_existing=args.verify,
             )
             print(json.dumps(result, ensure_ascii=False, indent=None if args.json else 2))
         elif args.command == "cache":

@@ -177,6 +177,14 @@ class DriveMCPTests(unittest.TestCase):
             })
             self.assertEqual(call.call_args_list[1].args[1]["pageToken"], "page2")
 
+    def test_incomplete_search_never_proves_absence_or_uniqueness(self):
+        with patch.object(self.drive, "call", side_effect=[
+            {"files": [{"id": "a"}], "nextPageToken": "page2"},
+            {"files": [], "incompleteSearch": True},
+        ]):
+            with self.assertRaisesRegex(DriveMCPError, "incomplete"):
+                self.drive.search("title = 'recording.txt'")
+
     def test_download_decodes_exact_bytes_and_hash_without_second_full_buffer(self):
         audio = bytes(range(256)) * 5000
         record = {"id": "audio", "fileSize": str(len(audio))}

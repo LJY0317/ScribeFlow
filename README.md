@@ -89,6 +89,7 @@ chmod 700 "$base" "$base/gwscli-home"
 
 scribeflow scan root --recursive --json
 scribeflow scan '폴더_ID' --models --limit 50 --json
+scribeflow scan '폴더_ID' --models --verify --limit 1 --json
 scribeflow paths 'https://drive.google.com/file/d/파일_ID/view'
 scribeflow transcribe '파일_ID' --json
 scribeflow transcribe '파일_ID' --format md --output '전사문.md'
@@ -106,7 +107,7 @@ scribeflow transcribe '파일_ID' --format md --output '전사문.md'
 - 기록된 본문 SHA-256과 실제 본문이 일치할 때만 자동 갱신합니다. 본문 해시가 없거나 변경된 전사문은 기존 내용을 보존하며, 사용자가 직접 재전사를 요청할 때만 갱신합니다. Drive의 일반 버전 기록 정책을 사용하고 별도 영구 백업은 만들지 않습니다. 같은 모델 ID의 비공개 내부 변경이나 알려지지 않은 모델 차이를 추측하지 않습니다.
 - `--replace-existing` 또는 `retranscribe_audio`는 원본 SHA-256이 확인된 기존 파일을 명시적으로 재전사합니다. 기존 파일의 형식에 맞추어 요청해야 합니다. 전체 Drive를 자동으로 순회하거나 일괄 갱신하지 않습니다.
 
-scan은 파일 목록과 같은 폴더의 동명 TXT·MD를 비교합니다. 공식 MCP가 원본 SHA-256을 반환하지 않으므로 목록만으로 기존 전사문을 검증한 것으로 표시하지 않습니다. 동명 후보는 unverified_existing이며, 후보가 검색에 나타나지 않은 경우에도 실제 부재를 보장하지 않습니다. --models는 지정한 한도 내 전사문의 기록된 모델과 원본 해시를 읽습니다. 실제 재사용 또는 갱신 판단은 선택한 원본을 다운로드해 SHA-256을 확인한 뒤 이루어집니다. 전체 음성을 일괄 다운로드하거나 재전사하지 않습니다.
+scan은 파일 목록과 같은 폴더의 동명 TXT·MD를 비교합니다. 공식 MCP가 원본 SHA-256을 반환하지 않으므로 기본 목록만으로 기존 전사문을 검증한 것으로 표시하지 않습니다. 동명 후보는 unverified_existing이며, 검색 서버가 불완전한 결과를 알리면 부재나 유일성을 단정하지 않고 중단합니다. --models는 지정한 한도 내 전사문의 기록된 모델과 원본 해시를 읽습니다. --verify를 명시하면 동명 후보가 있는 원본을 --limit개까지 순서대로 내려받아 SHA-256과 변경되지 않은 ETag를 확인하고, 전사문 원본 해시와 비교합니다. --models와 함께 사용하면 본문이 수정되지 않고 유일한 후보만 자동 모델 갱신 후보로 표시합니다. 비교에 사용한 음성 임시 파일은 제거하며 OpenAI를 호출하거나 Drive에 쓰지 않습니다. 확인하지 않은 원본은 계속 미검증 상태입니다. 전사 요청에서도 실제 재사용 또는 갱신 판단은 선택한 원본의 SHA-256을 확인한 뒤 이루어집니다.
 
 ### ChatGPT 원격 MCP 사용
 

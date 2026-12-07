@@ -4,10 +4,15 @@ No real OpenAI API, Google Cloud resources, credentials or user files are used.
 """
 
 import hashlib
+import base64
+import io
+import os
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -15,6 +20,10 @@ from unittest.mock import patch
 from scribeflow.pipeline import transcribe
 from scribeflow.provenance import source_fingerprint
 from scribeflow.quality import compare_transcripts
+from scribeflow.cloud_worker import run_job
+from scribeflow.drive_mcp import DriveMCP
+from scribeflow.engine import MAX_UPLOAD_BYTES, CHUNK_TARGET_BYTES, hash_file
+from scribeflow.linked_drive import DriveCredential
 
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
@@ -145,6 +154,156 @@ class IntegratedTranscriptionTests(unittest.TestCase):
                 {p.name for p in root.glob("*.txt")},
                 {text_file.name},
             )
+
+
+class SyntheticDrive:
+    """Fake network boundary only: real DriveMCP, worker, engine and publication."""
+
+    source_id = "audio_" + "a" * 25
+    folder_id = "folder_" + "b" * 25
+    text_id = "text_" + "c" * 25
+
+    def __init__(self, source):
+        self.source = source
+        self.records = {
+            self.source_id: {"id": self.source_id, "title": source.name, "parentId": self.folder_id,
+                             "mimeType": "audio/wav", "fileSize": str(source.stat().st_size), "etag": "audio-v1"},
+            self.folder_id: {"id": self.folder_id, "mimeType": "application/vnd.google-apps.folder",
+                             "capabilities": {"canAddChildren": True}},
+        }
+        self.text = None
+        self.creates = 0
+
+    def download(self, drive, record, destination):
+        if record != self.records[self.source_id]:
+            raise AssertionError("Unexpected synthetic source")
+        shutil.copyfile(self.source, destination)
+        return hash_file(destination)
+
+    def call(self, drive, tool, args, **kwargs):
+        if tool == "get_file_metadata":
+            return dict(self.records[args["fileId"]])
+        if tool == "search_files":
+            return {"files": [dict(record) for key, record in self.records.items()
+                              if key == self.text_id and "title = '" + record["title"] + "'" in args["query"]]}
+        if tool == "create_file":
+            if self.text is not None or args["parentId"] != self.folder_id:
+                raise AssertionError("Duplicate or misplaced publication")
+            self.creates += 1
+            self.text = args["textContent"].encode("utf-8")
+            record = {"id": self.text_id, "title": args["title"], "parentId": self.folder_id,
+                      "mimeType": args["contentMimeType"], "fileSize": str(len(self.text)),
+                      "etag": "text-v1", "capabilities": {"canEdit": True}}
+            self.records[self.text_id] = record
+            return dict(record)
+        if tool == "download_file_content" and args["fileId"] == self.text_id:
+            return {"id": self.text_id, "content": base64.b64encode(self.text).decode("ascii")}
+        raise AssertionError("Unexpected synthetic Drive tool: " + tool)
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
+class DriveByteLimitContractTests(unittest.TestCase):
+    """Exercise the actual 25 MB limit through the migrated Drive workflow."""
+
+    def fixture(self, directory, seconds, rate, silence=None):
+        source = directory / "recording.wav"
+        with wave.open(str(source), "wb") as stream:
+            stream.setnchannels(1)
+            stream.setsampwidth(2)
+            stream.setframerate(rate)
+            for second in range(seconds):
+                # Distinct second markers make lost/duplicated PCM observable.
+                amp = 8000 + second
+                frame = (b"\0\0\0\0" if silence and silence[0] <= second < silence[1]
+                         else struct.pack("<hh", amp, -amp))
+                stream.writeframesraw(frame * (rate // 2))
+        return source
+
+    def capture_client(self, uploads):
+        def create(*, file, **payload):
+            data = file.read()
+            self.assertLessEqual(len(data), MAX_UPLOAD_BYTES)
+            self.assertEqual(payload["model"], "gpt-transcribe")
+            with wave.open(io.BytesIO(data), "rb") as stream:
+                uploads.append((len(data), hashlib.sha256(data).hexdigest(), stream.getparams(),
+                                stream.readframes(stream.getnframes())))
+            return SimpleNamespace(text=f"Synthetic transcript {len(uploads)}.", languages=[{"code": "ko"}])
+        return SimpleNamespace(audio=SimpleNamespace(transcriptions=SimpleNamespace(create=create)))
+
+    def check_published(self, drive, output_format, uploads, expected_hash):
+        self.assertEqual(drive.creates, 1)
+        self.assertEqual(drive.records[drive.text_id]["title"], "recording." + output_format)
+        self.assertEqual(drive.records[drive.text_id]["parentId"], drive.folder_id)
+        text = drive.text.decode("utf-8")
+        self.assertEqual(source_fingerprint(text), expected_hash)
+        for i in range(1, len(uploads) + 1):
+            self.assertIn(f"Synthetic transcript {i}.", text)
+
+    def test_long_under_25mb_drive_audio_uploads_original_once(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = self.fixture(root, 1200, 8000)
+            self.assertLess(source.stat().st_size, MAX_UPLOAD_BYTES)
+            before = hash_file(source)
+            drive, uploads = SyntheticDrive(source), []
+            credential = DriveCredential("synthetic", 0)
+            adapter = DriveMCP(credential, binary_transfer=drive)
+            url = "https://drive.google.com/file/d/" + drive.source_id + "/view"
+            with patch.object(DriveMCP, "call", autospec=True, side_effect=drive.call), \
+                 patch("scribeflow.pipeline.local_drive", return_value=adapter), \
+                 patch("scribeflow.pipeline.cache_root", return_value=root / "cache"), \
+                 patch("scribeflow.engine.get_api_key", return_value="synthetic"), \
+                 patch("openai.OpenAI", return_value=self.capture_client(uploads)):
+                result = transcribe(url, output_format="md")
+                reused = transcribe(url, output_format="txt")
+            self.assertEqual(result["status"], "created")
+            self.assertEqual(reused["status"], "skipped_existing")
+            self.assertEqual(reused["transcript_file_id"], result["transcript_file_id"])
+            self.assertEqual(len(uploads), 1)
+            self.assertEqual(uploads[0][1], before)
+            self.assertEqual(hash_file(source), before)
+            self.check_published(drive, "md", uploads, before)
+
+    def test_over_25mb_remote_worker_preserves_pcm_and_boundary_policy(self):
+        for silence in (None, (615, 625)):
+            with self.subTest(silence=silence), tempfile.TemporaryDirectory() as folder:
+                source = self.fixture(Path(folder), 1000, 16000, silence)
+                self.assertGreater(source.stat().st_size, MAX_UPLOAD_BYTES)
+                before = hash_file(source)
+                drive, uploads = SyntheticDrive(source), []
+                env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(Path.home()),
+                       "SCRIBEFLOW_SOURCE_FILE_ID": drive.source_id, "SCRIBEFLOW_LINKED_DRIVE_ENVELOPE": "synthetic",
+                       "SCRIBEFLOW_REQUEST_OWNER": "synthetic-owner", "OPENAI_API_KEY": "synthetic",
+                       "SCRIBEFLOW_REMOTE_TRANSFER": "official-cli"}
+                credential = DriveCredential("synthetic", 0)
+                with patch.dict(os.environ, env, clear=True), \
+                     patch("scribeflow.cloud_worker.DriveCredential.open", return_value=credential), \
+                     patch("scribeflow.cloud_worker.CloudWorkspaceTransfer", return_value=drive), \
+                     patch.object(DriveMCP, "call", autospec=True, side_effect=drive.call), \
+                     patch("openai.OpenAI", return_value=self.capture_client(uploads)):
+                    result = run_job()
+                    reused = run_job()
+                self.assertEqual(result["status"], "created")
+                self.assertEqual(reused["status"], "skipped_existing")
+                self.assertEqual(len(uploads), 2)
+                self.assertTrue(all(0 < item[0] <= CHUNK_TARGET_BYTES for item in uploads))
+                self.assertTrue(all(item[2].sampwidth == 2 and item[2].framerate == 16000
+                                    and item[2].nchannels == 1 for item in uploads))
+                with wave.open(str(source), "rb") as stream:
+                    original = stream.readframes(stream.getnframes())
+                first, last = uploads[0][3], uploads[1][3]
+                overlap = len(first) + len(last) - len(original)
+                if silence is None:
+                    self.assertGreaterEqual(overlap, 2.8 * 16000 * 2)
+                    self.assertLessEqual(overlap, 3.2 * 16000 * 2)
+                    self.assertEqual(first[-overlap:], last[:overlap])
+                else:
+                    self.assertEqual(overlap, 0)
+                    cut = len(first) / (16000 * 2)
+                    self.assertTrue(silence[0] <= cut <= silence[1])
+                self.assertEqual(first + last[overlap:], original)
+                self.assertEqual(hash_file(source), before)
+                self.check_published(drive, "txt", uploads, before)
 
 
 if __name__ == "__main__":

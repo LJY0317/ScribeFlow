@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .drive_mcp import DriveMCP, quote_query
+from .cache import download_workspace
+from .drive_mcp import DriveMCP, DriveMCPError, quote_query
 from .drive_transfer import LocalWorkspaceTransfer
-from .engine import SUPPORTED_AUDIO_SUFFIXES
-from .provenance import source_fingerprint, transcript_model
+from .engine import SUPPORTED_AUDIO_SUFFIXES, configured_model
+from .provenance import can_upgrade_transcript, source_fingerprint, transcript_model
 
 
 class LocalDriveCredential:
@@ -80,8 +82,32 @@ def folder_id(value: str) -> str:
     raise ValueError("Select a Drive folder ID, folder URL, or 'root'.")
 
 
-def scan_drive(folder: str, recursive: bool = False, limit: int = 50, *, include_models: bool = False) -> dict:
-    """Inventory eligible metadata; never bulk-download audio merely to check hashes."""
+def _verified_record(drive, record: dict) -> dict:
+    fresh = drive.metadata(record["id"])
+    if (fresh.get("trashed") or not fresh.get("etag")
+            or any(fresh.get(k) != record.get(k) for k in ("id", "title", "parentId", "fileSize"))
+            or (record.get("etag") and record["etag"] != fresh["etag"])):
+        raise DriveMCPError("Drive inventory changed; scan again before verification")
+    return fresh
+
+
+def _verify_source(drive, record: dict) -> str:
+    # Import lazily: pipeline uses this module for its ordinary Drive inventory.
+    from .pipeline import cache_root
+
+    fresh = _verified_record(drive, record)
+    key = hashlib.sha256(("drive:" + fresh["id"]).encode()).hexdigest()
+    with download_workspace(cache_root(), key) as private:
+        digest = drive.download_to(fresh, private / "audio")
+        _verified_record(drive, fresh)
+    return digest
+
+
+def scan_drive(folder: str, recursive: bool = False, limit: int = 50, *, include_models: bool = False,
+               verify_existing: bool = False) -> dict:
+    """Inventory metadata by default; explicitly verify a bounded number of audio pairs."""
+    if not 1 <= limit <= 1000:
+        raise ValueError("Scan limit must be between 1 and 1000")
     selected = folder_id(folder)
     drive = local_drive()
     parent_filter = quote_query(selected) + " in ancestors" if recursive else "parentId = " + quote_query(selected)
@@ -99,7 +125,8 @@ def scan_drive(folder: str, recursive: bool = False, limit: int = 50, *, include
         key=lambda r: (r.get("title", ""), r["id"]),
     )
     pending, unverified, recorded = [], [], []
-    pending_count = unverified_count = 0
+    pending_count = unverified_count = verified_count = checked_audio = 0
+    current_model = configured_model() if include_models and verify_existing else None
     for record in audio:
         name = record["title"]
         parent = record.get("parentId")
@@ -113,23 +140,44 @@ def scan_drive(folder: str, recursive: bool = False, limit: int = 50, *, include
             if len(pending) < limit:
                 pending.append(item)
             continue
-        unverified_count += 1
-        if len(unverified) < limit:
-            unverified.append({**item, "status": "unverified_existing"})
-        if include_models:
-            for candidate in matches:
-                if len(recorded) >= limit:
-                    break
-                data = drive.read_blob(candidate).decode("utf-8-sig")
+        source_sha = None
+        if verify_existing and checked_audio < limit:
+            source_sha = _verify_source(drive, record)
+            checked_audio += 1
+        states = []
+        for candidate in matches:
+            data = ""
+            if source_sha or (include_models and len(recorded) < limit):
+                fresh = _verified_record(drive, candidate) if source_sha else candidate
+                try:
+                    data = drive.read_blob(fresh).decode("utf-8-sig")
+                except UnicodeError:
+                    pass  # Unverified text is never eligible for auto-upgrade.
+                if source_sha:
+                    _verified_record(drive, fresh)
+            saved_sha = source_fingerprint(data)
+            state = ("skipped_existing" if source_sha and source_sha == saved_sha
+                     else "source_mismatch" if source_sha and saved_sha
+                     else "unverified_existing")
+            states.append(state)
+            if include_models and len(recorded) < limit:
                 recorded.append({**item, "transcript_drive_file_id": candidate["id"],
                                  "output_format": Path(candidate["title"]).suffix.lower()[1:],
-                                 "status": "unverified_existing", "model": transcript_model(data),
-                                 "recorded_source_sha256": source_fingerprint(data),
-                                 "upgrade_candidate": False})
-    result = {"folder": selected, "total_audio": len(audio), "already_transcribed": 0,
+                                 "status": state, "model": transcript_model(data),
+                                 "recorded_source_sha256": saved_sha,
+                                 "upgrade_candidate": bool(state == "skipped_existing" and len(matches) == 1
+                                                           and can_upgrade_transcript(data, current_model))})
+        if "skipped_existing" in states:
+            verified_count += 1
+        else:
+            unverified_count += 1
+            if len(unverified) < limit:
+                unverified.append({**item, "status": "source_mismatch" if "source_mismatch" in states else "unverified_existing"})
+    result = {"folder": selected, "total_audio": len(audio), "already_transcribed": verified_count,
               "unverified_count": unverified_count, "unverified": unverified,
               "untranscribed_count": pending_count, "untranscribed": pending,
-              "verification": "metadata_only"}
+              "verification": "bounded_sha256" if verify_existing else "metadata_only",
+              "verified_audio_count": checked_audio}
     if include_models:
         counts = {}
         for entry in recorded:

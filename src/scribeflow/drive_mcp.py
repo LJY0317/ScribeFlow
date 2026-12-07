@@ -177,6 +177,10 @@ class DriveMCP:
         token = ""
         while True:
             page = self.search_page(query, token)
+            # Exact-name searches drive duplicate-cost and no-overwrite
+            # decisions. An incomplete result cannot prove absence.
+            if page.get("incompleteSearch"):
+                raise DriveMCPError("Google Drive search is incomplete; no absence or uniqueness can be verified")
             for record in page.get("files", []):
                 if not isinstance(record, dict) or not record.get("id"):
                     raise DriveMCPError("Missing Drive search result ID")
