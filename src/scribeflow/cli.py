@@ -54,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
     paths.add_argument("--format", choices=("txt", "md"), default="txt")
 
     scan = sub.add_parser("scan", help="Google Drive 폴더의 전사 상태 조회 (OpenAI 호출 없음)")
-    scan.add_argument("folder", help="gdrive: 또는 gdrive:하위폴더")
+    scan.add_argument("folder", help="Drive 폴더 ID, URL 또는 root")
     scan.add_argument("--recursive", action="store_true")
     scan.add_argument("--limit", type=int, default=50)
     scan.add_argument("--json", action="store_true", help="에이전트용 JSON 출력")
@@ -79,7 +79,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     command = sub.add_parser("transcribe", help="구간별 전사 후 하나의 텍스트 저장")
-    command.add_argument("audio", help="로컬 경로 또는 gdrive:폴더/녹음.m4a")
+    command.add_argument("audio", help="로컬 경로 또는 Drive 파일 ID/URL")
     command.add_argument("--output", help="동일한 폴더에 저장할 출력 파일명")
     command.add_argument("--format", choices=("txt", "md"), default="txt", help="저장 형식 (기본 txt)")
     command.add_argument(

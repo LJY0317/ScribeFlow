@@ -13,7 +13,7 @@ class CliTests(unittest.TestCase):
         buffer = io.StringIO()
         with patch("scribeflow.cli.scan_drive", return_value=result):
             with contextlib.redirect_stdout(buffer):
-                self.assertEqual(main(["scan", "gdrive:", "--recursive", "--json"]), 0)
+                self.assertEqual(main(["scan", "root", "--recursive", "--json"]), 0)
         self.assertEqual(json.loads(buffer.getvalue()), result)
 
     def test_json_result_is_from_pipeline(self):

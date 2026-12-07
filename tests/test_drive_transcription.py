@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
-from urllib.error import HTTPError
+from scribeflow.drive_mcp import DriveMCPError, DriveApprovalRequired
 
 from scribeflow.drive_transcription import transcribe_drive, DriveTranscriptionError
 from scribeflow.linked_drive import DriveCredential
@@ -25,29 +25,47 @@ class DriveTranscriptionTests(unittest.TestCase):
         self.audio = b"synthetic recording"
         self.sha = hashlib.sha256(self.audio).hexdigest()
         self.credential = DriveCredential("test", 0)
-        self.source = {"id": self.audio_id, "name": "sample.m4a", "parents": [self.folder],
-                       "sha256Checksum": self.sha, "capabilities": {"canDownload": True}}
+        self.source = {"id": self.audio_id, "title": "sample.m4a", "parentId": self.folder,
+                       "mimeType": "audio/mp4", "fileSize": str(len(self.audio)), "etag": "source-v1"}
         self.old_text = stamp_transcript("Old speech", self.sha).encode()
         self.metadata = TranscriptMetadata("sample.m4a", len(self.audio), 1, "OpenAI",
                                            "gpt-transcribe", datetime.now(timezone.utc))
         self.new_text = stamp_transcript("New speech", self.sha, self.metadata).encode()
-        self.target = {"id": self.text_id, "name": "sample.txt", "mimeType": "text/plain",
-                       "sha256Checksum": hashlib.sha256(self.old_text).hexdigest(),
+        self.target = {"id": self.text_id, "title": "sample.txt", "mimeType": "text/plain",
+                       "fileSize": str(len(self.old_text)), "etag": "text-v1", "parentId": self.folder,
                        "capabilities": {"canEdit": True}}
+        self.parent = {"id": self.folder, "mimeType": "application/vnd.google-apps.folder",
+                       "capabilities": {"canAddChildren": True}}
+        adapter = patch("scribeflow.drive_transcription.DriveMCP")
+        self.drive = adapter.start().return_value
+        self.addCleanup(adapter.stop)
+        self.file_metadata = self.drive.metadata
+        self.file_metadata.side_effect = lambda file_id: dict({
+            self.audio_id: self.source, self.text_id: self.target, self.folder: self.parent,
+        }[file_id])
+        self.download_file = self.drive.download_to
+        self.download_file.side_effect = self.fake_download
+        self.read_transcript = self.drive.read_blob
+        self.read_transcript.return_value = self.old_text
+        self.create_transcript = self.drive.create_text
+        self.create_transcript.return_value = {"id": self.text_id}
+        self.update_transcript = self.drive.replace_text
+        self.update_transcript.return_value = {"id": self.text_id}
+        self.find_transcripts_by_name = self.drive.search
+        self.find_transcripts_by_name.return_value = []
         for name, kwargs in {
-            "file_metadata": {"side_effect": lambda cred, file_id: dict(self.source if file_id == self.audio_id else self.target)},
-            "download_file": {"side_effect": lambda cred, file_id, destination: destination.write_bytes(self.audio)},
-            "sibling_transcripts": {"return_value": []},
+            "_siblings": {"return_value": []},
             "can_add_to_folder": {"return_value": True},
-            "read_transcript": {"return_value": self.old_text},
             "transcribe": {"side_effect": self.fake_engine},
-            "create_transcript": {"return_value": {"id": self.text_id}},
-            "update_transcript": {"return_value": {"id": self.text_id}},
-            "find_transcripts_by_name": {"return_value": []},
         }.items():
             p = patch("scribeflow.drive_transcription." + name, **kwargs)
-            setattr(self, name, p.start())
+            setattr(self, "sibling_transcripts" if name == "_siblings" else name, p.start())
             self.addCleanup(p.stop)
+
+    def fake_download(self, record, destination):
+        self.assertEqual(record["id"], self.audio_id)
+        destination.write_bytes(self.audio)
+        return self.sha
 
     def fake_engine(self, source, output_format, **kwargs):
         self.assertEqual(Path(source).read_bytes(), self.audio)
@@ -62,8 +80,8 @@ class DriveTranscriptionTests(unittest.TestCase):
 
     def test_new_markdown_is_uploaded_by_parent_id_with_actual_returned_id(self):
         result = self.run_drive(output_format="md")
-        self.download_file.assert_called_once_with(self.credential, self.audio_id, self.root / "audio.m4a")
-        self.create_transcript.assert_called_once_with(self.credential, self.folder, "sample.md", self.new_text, "text/markdown")
+        self.download_file.assert_called_once_with(self.source, self.root / "audio.m4a")
+        self.create_transcript.assert_called_once_with(self.folder, "sample.md", self.new_text, "text/markdown")
         self.assertEqual(result["transcript_file_id"], self.text_id)
         self.assertEqual(result["output_format"], "md")
 
@@ -73,7 +91,7 @@ class DriveTranscriptionTests(unittest.TestCase):
         self.assertEqual(result["status"], "skipped_existing")
         self.assertEqual(result["output_format"], "txt")
         self.assertEqual(result["transcript_file_id"], self.text_id)
-        self.download_file.assert_not_called()
+        self.download_file.assert_called_once()
         self.transcribe.assert_not_called()
         self.create_transcript.assert_not_called()
 
@@ -86,8 +104,8 @@ class DriveTranscriptionTests(unittest.TestCase):
             contents = re.sub(r" \| Transcript SHA256: [0-9a-f]{64}", "", contents)
         self.old_text = contents.encode()
         self.read_transcript.return_value = self.old_text
-        self.target.update(name=name, sha256Checksum=hashlib.sha256(self.old_text).hexdigest(),
-                           parents=[self.folder])
+        self.target.update(title=name, fileSize=str(len(self.old_text)),
+                           mimeType="text/markdown" if name.endswith(".md") else "text/plain", parentId=self.folder)
         self.sibling_transcripts.return_value = [self.target]
 
     def test_known_unchanged_model_is_upgraded_in_place_even_if_other_format_requested(self):
@@ -98,7 +116,7 @@ class DriveTranscriptionTests(unittest.TestCase):
         self.assertEqual(result["model"], "gpt-transcribe")
         self.assertEqual(result["output_format"], "md")
         self.assertEqual(result["transcript_file_id"], self.text_id)
-        self.update_transcript.assert_called_once_with(self.text_id, "test", self.new_text, content_type="text/markdown")
+        self.update_transcript.assert_called_once_with(self.target, self.new_text, "text/markdown")
         self.create_transcript.assert_not_called()
 
     def test_legacy_body_requires_explicit_retranscription(self):
@@ -120,10 +138,10 @@ class DriveTranscriptionTests(unittest.TestCase):
 
     def test_already_current_alternate_format_avoids_upgrading_older_requested_format(self):
         self.existing_model("whisper-1")
-        alt = {**self.target, "name": "sample.md", "id": "alt_" + "a" * 25}
+        alt = {**self.target, "title": "sample.md", "mimeType": "text/markdown", "id": "alt_" + "a" * 25}
         self.sibling_transcripts.return_value = [self.target, alt]
-        self.read_transcript.side_effect = lambda file_id, *args, **kwargs: (
-            self.new_text if file_id == alt["id"] else self.old_text)
+        self.read_transcript.side_effect = lambda record: (
+            self.new_text if record["id"] == alt["id"] else self.old_text)
         result = self.run_drive()
         self.assertEqual(result["status"], "skipped_existing")
         self.assertEqual(result["transcript_file_id"], alt["id"])
@@ -138,20 +156,20 @@ class DriveTranscriptionTests(unittest.TestCase):
         self.transcribe.assert_not_called()
 
     def test_moved_matching_transcript_is_found_for_explicit_replacement(self):
-        self.find_transcripts_by_name.return_value = [self.text_id]
+        self.find_transcripts_by_name.return_value = [self.target]
         self.assertEqual(self.run_drive(replace_existing=True)["status"], "replaced")
         self.update_transcript.assert_called_once()
         self.create_transcript.assert_not_called()
 
     def test_explicit_replacement_works_without_accessible_source_parent(self):
-        self.source.pop("parents")
-        self.target["name"] = "renamed.md"
+        self.source.pop("parentId")
+        self.target["title"] = "renamed.md"
         self.target["mimeType"] = "text/markdown"
         result = self.run_drive(output_format="md", replace_existing=True, transcript_file_id=self.text_id)
         self.assertEqual(result["status"], "replaced")
         self.sibling_transcripts.assert_not_called()
         self.can_add_to_folder.assert_not_called()
-        self.update_transcript.assert_called_once_with(self.text_id, "test", self.new_text, content_type="text/markdown")
+        self.update_transcript.assert_called_once_with(self.target, self.new_text, "text/markdown")
 
     def test_same_name_conflict_or_temporary_candidate_error_never_bills(self):
         self.sibling_transcripts.return_value = [self.target]
@@ -159,22 +177,84 @@ class DriveTranscriptionTests(unittest.TestCase):
         with self.assertRaises(DriveTranscriptionError) as failure:
             self.run_drive()
         self.assertEqual(failure.exception.code, "destination_conflict")
-        self.read_transcript.side_effect = HTTPError("https://example.invalid", 503, "unavailable", None, None)
-        with self.assertRaises(HTTPError):
+        self.read_transcript.side_effect = DriveMCPError("unavailable")
+        with self.assertRaises(DriveMCPError):
             self.run_drive(replace_existing=True)
         self.transcribe.assert_not_called()
 
     def test_source_change_after_transcription_prevents_publication(self):
-        self.file_metadata.side_effect = [self.source, {**self.source, "sha256Checksum": "f" * 64}]
+        self.file_metadata.side_effect = [self.source, self.source, self.parent, {**self.source, "etag": "source-v2"}]
         with self.assertRaises(DriveTranscriptionError) as failure:
             self.run_drive()
         self.assertEqual(failure.exception.code, "source_changed")
         self.create_transcript.assert_not_called()
 
     def test_changed_replacement_is_not_overwritten(self):
-        self.file_metadata.side_effect = [self.source, self.target, self.source,
-                                          {**self.target, "sha256Checksum": "f" * 64}]
+        self.file_metadata.side_effect = [self.source, self.source, self.target, self.source,
+                                          {**self.target, "etag": "text-v2"}]
+        self.read_transcript.side_effect = [self.old_text, b"manual edit"]
         with self.assertRaises(DriveTranscriptionError) as failure:
             self.run_drive(replace_existing=True, transcript_file_id=self.text_id)
         self.assertEqual(failure.exception.code, "destination_changed")
         self.update_transcript.assert_not_called()
+
+    def test_google_approval_required_during_read_prevents_paid_transcription(self):
+        self.download_file.side_effect = DriveApprovalRequired("user approval required")
+        with self.assertRaises(DriveApprovalRequired):
+            self.run_drive()
+        self.transcribe.assert_not_called()
+        self.create_transcript.assert_not_called()
+
+    def test_missing_etag_does_not_pay_or_write(self):
+        self.source.pop("etag")
+        with self.assertRaises(DriveTranscriptionError) as failure:
+            self.run_drive()
+        self.assertEqual(failure.exception.code, "missing_etag")
+        self.transcribe.assert_not_called()
+
+    def test_pre_inference_marker_failure_prevents_paid_call(self):
+        from unittest.mock import Mock
+        marker = Mock(side_effect=RuntimeError("checkpoint unavailable"))
+        with self.assertRaises(RuntimeError):
+            self.run_drive(before_inference=marker)
+        marker.assert_called_once_with("txt")
+        self.transcribe.assert_not_called()
+
+    def test_source_changes_during_download_prevent_paid_transcription(self):
+        self.file_metadata.side_effect = [self.source, {**self.source, "etag": "source-v2"}]
+        with self.assertRaises(DriveTranscriptionError) as failure:
+            self.run_drive()
+        self.assertEqual(failure.exception.code, "source_changed")
+        self.transcribe.assert_not_called()
+
+    def test_uncertain_create_recovery_reads_exact_bytes_and_never_recreates(self):
+        from scribeflow.drive_transcription import publish_prepared
+        prepared = []
+        self.run_drive(publish_callback=lambda drive, draft: prepared.append(draft) or {"ok": False})
+        draft = prepared[0]
+        with self.assertRaises(DriveTranscriptionError) as failure:
+            publish_prepared(self.drive, draft, reconcile=True, verify_only=True)
+        self.assertEqual(failure.exception.code, "publication_unconfirmed")
+        self.create_transcript.assert_not_called()
+        candidate = {**self.target, "fileSize": str(len(self.new_text))}
+        self.sibling_transcripts.return_value = [candidate]
+        self.read_transcript.return_value = self.new_text
+        result = publish_prepared(self.drive, draft, reconcile=True, verify_only=True)
+        self.assertEqual(result["transcript_file_id"], self.text_id)
+        self.create_transcript.assert_not_called()
+        self.transcribe.assert_called_once()
+
+    def test_uncertain_revision_recovery_does_not_overwrite_manual_edits(self):
+        from scribeflow.drive_transcription import publish_prepared
+        prepared = []
+        self.run_drive(replace_existing=True, transcript_file_id=self.text_id,
+                       publish_callback=lambda drive, draft: prepared.append(draft) or {"ok": False})
+        self.target["etag"] = "new-etag"
+        self.read_transcript.return_value = b"manual edit"
+        with self.assertRaises(DriveTranscriptionError):
+            publish_prepared(self.drive, prepared[0], verify_only=True)
+        self.update_transcript.assert_not_called()
+        self.read_transcript.return_value = self.new_text
+        self.assertEqual(publish_prepared(self.drive, prepared[0], verify_only=True)["transcript_file_id"], self.text_id)
+        self.update_transcript.assert_not_called()
+        self.transcribe.assert_called_once()

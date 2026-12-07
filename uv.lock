@@ -2518,17 +2518,22 @@ cloud = [
     { name = "google-auth", extra = ["requests"] },
     { name = "py-key-value-aio", extra = ["firestore", "wrappers-encryption"] },
 ]
+drive = [
+    { name = "fastmcp" },
+    { name = "google-auth", extra = ["requests"] },
+]
 
 [package.metadata]
 requires-dist = [
-    { name = "fastmcp", marker = "extra == 'cloud'", specifier = ">=4.1.7,<5" },
+    { name = "fastmcp", marker = "extra == 'drive'", specifier = ">=4.1.7,<5" },
     { name = "filelock", specifier = ">=3.32.7,<4" },
-    { name = "google-auth", extras = ["requests"], marker = "extra == 'cloud'", specifier = ">=2.40,<3" },
+    { name = "google-auth", extras = ["requests"], marker = "extra == 'drive'", specifier = ">=2.40,<3" },
     { name = "keyring", marker = "sys_platform == 'darwin'", specifier = ">=25.0,<27" },
     { name = "openai", specifier = ">=3.49.0,<4" },
     { name = "py-key-value-aio", extras = ["firestore", "wrappers-encryption"], marker = "extra == 'cloud'", specifier = ">=0.4.6,<0.5" },
+    { name = "scribeflow", extras = ["drive"], marker = "extra == 'cloud'" },
 ]
-provides-extras = ["cloud"]
+provides-extras = ["drive", "cloud"]
 
 [[package]]
 name = "sniffio"

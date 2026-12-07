@@ -13,15 +13,15 @@
 
 ChatGPT 원격 전사가 목표라면 **[처음부터 배포하고, 나중에 완전히 제거하는 안내](docs/cloud-run.md)**부터 시작하세요. 별도 유료 인증 업체나 항상 켜두는 PC는 필요 없습니다. 단, Google Cloud 결제 및 OpenAI API 사용료는 별도이며, 원격 서버의 최초 연결에는 Google OAuth 인증이 필요합니다.
 
-**동작 구조:** ChatGPT → Google OAuth가 적용된 Cloud Run MCP 서버 → 요청당 실행되는 Cloud Run Job → Google Drive API로 원본·기존 전사문 확인 → 필요한 경우 OpenAI 음성인식 → Drive API로 TXT 또는 Markdown 저장·갱신. 서버는 유휴 상태에서 0개 인스턴스로 축소됩니다. 로컬 CLI의 Drive 전사도 같은 파일 ID 기반 처리 코드와 모델 갱신 정책을 사용합니다.
+**동작 구조:** ChatGPT → Google OAuth가 적용된 Cloud Run MCP 서버 → 요청당 실행되는 Cloud Run Job → 공식 Google Drive MCP로 원본·기존 전사문 확인 → 필요한 경우 OpenAI 음성인식 → 공식 Drive MCP로 TXT 또는 Markdown 저장·갱신. 서버는 유휴 상태에서 0개 인스턴스로 축소됩니다. 로컬 CLI의 Drive 전사도 같은 파일 ID 기반 처리 코드와 모델 갱신 정책을 사용합니다.
 
-실제 검증: 개인 Drive와 공유받은 Drive 폴더에서 각각 기존 TXT를 휴지통으로 옮긴 뒤, **원본 M4A만 남긴 상태로 새 TXT를 생성**했습니다(2026-11-13). 별도 설치한 컴퓨터·모바일의 ChatGPT 연결 자동 승계 여부는 환경별로 확인해야 합니다.
+이전 REST 기반 릴리스(0.7.1)의 실제 검증: 개인 Drive와 공유받은 Drive 폴더에서 각각 기존 TXT를 휴지통으로 옮긴 뒤, **원본 M4A만 남긴 상태로 새 TXT를 생성**했습니다(2026-11-13). 별도 설치한 컴퓨터·모바일의 ChatGPT 연결 자동 승계 여부는 환경별로 확인해야 합니다.
 
 ## 로컬 CLI 설치 (선택)
 
 - [uv](https://docs.astral.sh/uv/), FFmpeg/FFprobe (Python 3.10+는 uv가 관리 가능)
 - OpenAI API 키와 사용 가능한 API 크레딧
-- Google Drive를 사용할 경우 [rclone](https://rclone.org/drive/)의 Google OAuth `gdrive:` 연결 (로컬 파일 처리에는 불필요)
+- Google Drive 직접 사용 시 에이전트용 Google OAuth 자격 증명 및 `scribeflow[drive]` 추가 설치 (로컬 파일 처리에는 불필요)
 
 ```bash
 uv tool install "git+https://github.com/LJY0317/ScribeFlow.git"
@@ -29,7 +29,7 @@ scribeflow auth set       # macOS 전용: API 키를 키체인에 저장
 scribeflow auth status
 ```
 
-macOS가 아닌 환경에서는 `auth set` 대신 `OPENAI_API_KEY` 환경변수를 설정하세요. FFmpeg 설치는 macOS(Homebrew `brew install ffmpeg`), Windows(`winget install Gyan.FFmpeg`), Linux(배포판 패키지 관리자) 등을 이용할 수 있습니다. 로컬 CLI에서 Google Drive 파일을 직접 처리할 때만 `rclone config`로 이름이 `gdrive`인 원격 저장소를 추가하세요. 로컬 파일과 ChatGPT 원격 MCP에는 rclone이 필요 없습니다. 개발용 소스 설치는 `git clone` → `uv sync` → `uv run scribeflow ...` 순서입니다.
+macOS가 아닌 환경에서는 `auth set` 대신 `OPENAI_API_KEY` 환경변수를 설정하세요. FFmpeg 설치는 macOS(Homebrew `brew install ffmpeg`), Windows(`winget install Gyan.FFmpeg`), Linux(배포판 패키지 관리자) 등을 이용할 수 있습니다. Drive를 사용하는 로컬 CLI와 원격 MCP는 공식 Drive MCP를 사용합니다. rclone 설치는 필요 없습니다. 개발용 소스 설치는 `git clone` → `uv sync` → `uv run scribeflow ...` 순서입니다.
 
 키는 채팅, 저장소 또는 명령 인수에 붙여넣지 마세요. macOS 이외에서는 `OPENAI_API_KEY` 환경변수를 사용합니다. `auth status`는 키 저장 여부만 검사합니다.
 
@@ -50,31 +50,53 @@ scribeflow transcribe '/path/to/한국어녹음.m4a' --format md
 
 ### Google Drive
 
-1. `rclone config`로 Google Drive 원격 저장소의 이름을 `gdrive`로 설정합니다.
-2. 음성 파일의 **Google Drive URL, 파일 ID 또는 `gdrive:폴더/녹음.m4a` 경로**를 전달합니다.
-3. URL·ID는 Drive API에 직접 전달합니다. rclone은 로컬 OAuth 갱신과 경로·폴더 탐색에만 사용합니다. 원본 다운로드, 기존 전사문 확인, 저장·갱신은 원격 MCP와 동일한 Drive API 코드가 파일 ID로 수행합니다. 별도의 rclone 파일 전송 fallback은 없습니다.
+로컬 CLI와 원격 Worker는 공통 Drive 전사 코드를 사용합니다. 로컬의 검색·파일 정보·전사문 저장은 Google 공식 MCP, 음성 다운로드는 공식 Workspace CLI(gwscli)를 이용합니다. 직접 Drive REST 요청 및 rclone 연결은 사용하지 않습니다.
+
+1. Google Cloud 프로젝트에서 Drive MCP 서비스를 활성화하고 [Google의 MCP 인증 안내](https://developers.google.com/workspace/drive/api/guides/configure-mcp-server)에 따라 AI 에이전트용 데스크톱 OAuth 클라이언트를 준비합니다.
+2. 내려받은 OAuth 클라이언트 JSON은 저장소 외부의 비공개 위치에 보관합니다. 공식 Google OAuth 라이브러리로 데스크톱 브라우저에서 Drive 권한만 승인합니다. 공용 gcloud ADC 및 Cloud 관리 권한은 사용하지 않습니다.
+3. [공식 Google Workspace CLI](https://developers.google.com/workspace/guides/workspace-cli)를 설치한 뒤, 아래 전용 프로필에서 같은 Google 계정으로 읽기 권한을 승인합니다. CLI는 음성 다운로드에만 쓰고 전사문 저장은 MCP에서 처리합니다.
+4. Google이 표시하는 추가 파일별 승인은 직접 확인하고 선택합니다. 비대화형 실행에서는 자동 승인하지 않습니다.
 
 ```bash
-# 큰 Drive에서 탐색 범위를 제한하려면 해당 폴더의 ID를 선택적으로 설정
-export SCRIBEFLOW_DRIVE_ROOT_FOLDER_ID='구글드라이브_폴더_ID'
+uv tool install "scribeflow[drive] @ git+https://github.com/LJY0317/ScribeFlow.git"
+export SCRIBEFLOW_AUTH_DIR="$HOME/.config/scribeflow/oauth"
+mkdir -p "$SCRIBEFLOW_AUTH_DIR"
+chmod 700 "$SCRIBEFLOW_AUTH_DIR"
+# Desktop OAuth JSON을 private 경로에 저장하고 권한을 600으로 제한.
+chmod 600 "$SCRIBEFLOW_AUTH_DIR/local.json"
+export SCRIBEFLOW_DRIVE_CREDENTIALS="$SCRIBEFLOW_AUTH_DIR/authorized-user.json"
+# 소스 체크아웃에서 한 번 실행. 로그인할 계정을 정확히 지정.
+uv run --no-project --with google-auth-oauthlib python scripts/authorize-local-drive.py \
+  --client "$SCRIBEFLOW_AUTH_DIR/local.json" \
+  --output "$SCRIBEFLOW_DRIVE_CREDENTIALS" --email 'YOUR_GOOGLE_LOGIN_EMAIL'
 
-# Drive 폴더의 아직 전사하지 않은 음성 파일 검색 (전사 API 호출 없음)
-scribeflow scan gdrive: --recursive --json
+# 공식 사이트에서 받은 gwscli 실행 파일을 기본 경로에 배치.
+base="$HOME/.config/scribeflow"
+mkdir -p "$base/tools" "$base/gwscli-home"
+chmod 700 "$base" "$base/gwscli-home"
+# 기본 실행 파일: $base/tools/gwscli
+# 다른 경로라면 SCRIBEFLOW_GWSCLI_PATH를 지정.
+(
+  export HOME="$base/gwscli-home"
+  export XDG_CONFIG_HOME="$HOME/.config"
+  "$base/tools/gwscli" logging off
+  "$base/tools/gwscli" auth setup --oauth_client_file="$base/oauth/local.json"
+  "$base/tools/gwscli" auth login "drive get_file_metadata" "drive download_file_content"
+)
+# 동일한 전용 인증을 재사용하므로 다음 실행 때 재로그인할 필요 없음.
+# 기본 인증 파일: ~/.config/scribeflow/oauth/authorized-user.json
+# 전용 CLI 프로필 변경: SCRIBEFLOW_GWSCLI_HOME
 
-# 기존 TXT의 기록된 전사 모델과 각 원본 Drive 파일 ID 조회
-scribeflow scan 'gdrive:폴더' --recursive --models --limit 1000 --json
-
-# 파일 URL 입력 (일반 Google Drive 파일 보기 링크)
+scribeflow scan root --recursive --json
+scribeflow scan '폴더_ID' --models --limit 50 --json
 scribeflow paths 'https://drive.google.com/file/d/파일_ID/view'
-scribeflow transcribe 'https://drive.google.com/file/d/파일_ID/view' --json
-
-# 파일 ID로도 가능
 scribeflow transcribe '파일_ID' --json
+scribeflow transcribe '파일_ID' --format md --output '전사문.md'
 ```
 
-`SCRIBEFLOW_DRIVE_ROOT_FOLDER_ID`는 선택 사항입니다. 설정하면 해당 폴더와 하위 파일에서만 검색하고, 설정하지 않으면 연결된 Drive의 기본 루트를 사용합니다. 범위가 지정되지 않은 파일 URL·ID 전사에는 전체 Drive 탐색이 필요 없습니다. `paths`, `scan`, 경로 입력 또는 범위를 지정한 전사에서는 해당 범위의 경로를 확인합니다.
+파일은 Drive URL 또는 ID, 폴더는 URL·ID 또는 root로 지정합니다. 이전 gdrive: 경로와 rclone 인증은 지원하지 않습니다. 결과에는 실제 Drive 파일 ID·URL이 포함되며, paths는 예상 출력 파일명을 표시합니다.
 
-전사 결과의 JSON에는 `status`, `source`, `transcript`, `model`, 실제 Drive 파일 ID·URL이 포함됩니다. ID·URL을 직접 입력했거나 다른 폴더의 파일을 갱신해 경로를 알 수 없으면 `transcript=null`과 실제 Drive ID·URL을 반환합니다. 같은 폴더의 다른 이름을 명시하는 `--output`도 지원합니다. 모델은 `SCRIBEFLOW_TRANSCRIPTION_MODEL`로 지정할 수 있으며 기본값은 `gpt-transcribe`입니다.
+**전환 검증 상태:** 로컬 OAuth, MCP 검색·생성·조건부 갱신, 공통 코드에서 공식 CLI로 68,470,744바이트 음성 다운로드 및 SHA-256·ETag 검증을 확인했습니다. 원격 후보에도 공식 CLI 다운로드 경로를 연결했습니다. 현재 비활성 상태이며, 256 MiB 상한과 전용 단일 태스크 Job의 실제 인증·전송 검증을 완료하기 전에는 10 MB 직접 MCP 제한을 유지합니다. 원격 후보에는 유료 전사 중복 방지 표식과 24시간 암호화 저장 복구를 구현했습니다. publish_transcription은 이전 전사 결과만 복구하며 다시 전사하지 않습니다. 기존 호스트의 대화형 승인과 최신 MCP의 다중 요청 승인 전달을 모두 구현했으며, 최신 프로토콜의 서버 인스턴스 재시작 이후 복구를 모의 통합 시험했습니다. 실제 호스트 승인·복구와 원격 공식 CLI의 안전한 인증을 검증하기 전에는 기존 운영 배포를 교체하지 않습니다.
 
 ### 기존 전사문과 모델 갱신 정책 (CLI·MCP 공통)
 
@@ -84,11 +106,11 @@ scribeflow transcribe '파일_ID' --json
 - 기록된 본문 SHA-256과 실제 본문이 일치할 때만 자동 갱신합니다. 본문 해시가 없거나 변경된 전사문은 기존 내용을 보존하며, 사용자가 직접 재전사를 요청할 때만 갱신합니다. Drive의 일반 버전 기록 정책을 사용하고 별도 영구 백업은 만들지 않습니다. 같은 모델 ID의 비공개 내부 변경이나 알려지지 않은 모델 차이를 추측하지 않습니다.
 - `--replace-existing` 또는 `retranscribe_audio`는 원본 SHA-256이 확인된 기존 파일을 명시적으로 재전사합니다. 기존 파일의 형식에 맞추어 요청해야 합니다. 전체 Drive를 자동으로 순회하거나 일괄 갱신하지 않습니다.
 
-`scan --models`는 기존 TXT·MD 끝부분을 읽고 `transcribed`에 각 원본의 Drive ID, 전사문 ID·형식, 해시 검증 상태, 공급자·모델 ID·스냅샷·전사 시각을 반환합니다. `model_counts`에서 모델별 개수를 확인할 수 있습니다. 두 형식이 모두 있으면 각각 조회하며, 해시만 있는 구형 전사문은 `model`은 `null`입니다. `--limit`은 반환 목록의 크기를 제한하며 개수는 조회 범위 전체를 반영합니다. 에이전트는 `upgrade_candidate=true`인 원본 ID를 골라 갱신 후보를 찾을 수 있습니다. 이 플래그는 모델 변경 후보를 표시합니다. 본문 해시 미확인·불일치 시 명시적 재전사가 필요합니다. 조회 결과는 표준 출력에만 표시됩니다.
+scan은 파일 목록과 같은 폴더의 동명 TXT·MD를 비교합니다. 공식 MCP가 원본 SHA-256을 반환하지 않으므로 목록만으로 기존 전사문을 검증한 것으로 표시하지 않습니다. 동명 후보는 unverified_existing이며, 후보가 검색에 나타나지 않은 경우에도 실제 부재를 보장하지 않습니다. --models는 지정한 한도 내 전사문의 기록된 모델과 원본 해시를 읽습니다. 실제 재사용 또는 갱신 판단은 선택한 원본을 다운로드해 SHA-256을 확인한 뒤 이루어집니다. 전체 음성을 일괄 다운로드하거나 재전사하지 않습니다.
 
 ### ChatGPT 원격 MCP 사용
 
-[Cloud Run 배포 안내](docs/cloud-run.md)를 완료하면 ChatGPT에서 `ScribeFlow` MCP를 선택하고 Drive **파일 링크 또는 파일 ID**를 전달합니다. 원격 MCP는 연결된 Google 계정의 OAuth 권한으로 Drive API에 직접 접근합니다. 서버 측 rclone 설치나 별도 Drive 인증은 필요 없습니다. 기존 원격 설치를 업데이트할 때는 [이미지 갱신 절차](docs/cloud-run.md#6-사용--시험--운영)를 사용하면 기존 Google Cloud 설정이 유지됩니다.
+[Cloud Run 배포 안내](docs/cloud-run.md)를 완료하면 ChatGPT에서 `ScribeFlow` MCP를 선택하고 Drive **파일 링크 또는 파일 ID**를 전달합니다. 원격 MCP는 연결된 Google 계정의 OAuth 권한으로 공식 Drive MCP를 호출합니다. 서버 측 rclone 설치나 별도 Drive 인증 파일은 필요 없습니다. 기존 원격 설치를 업데이트할 때는 [이미지 갱신 절차](docs/cloud-run.md#6-사용--시험--운영)를 사용하면 기존 Google Cloud 설정이 유지됩니다.
 
 - `transcribe_audio`는 새 녹음을 전사합니다. 기본 `output_format="txt"`이며, `output_format="md"`를 선택하면 Markdown으로 저장합니다. 같은 파일의 실행 중 작업은 재사용합니다. 완료 후 새로운 요청은 현재 Drive 상태와 Worker 모델을 다시 확인합니다. 원본 SHA-256이 일치하는 기존 TXT·MD는 위 모델 갱신 정책에 따라 재사용하거나 기존 ID에 갱신합니다. 실패한 작업 등을 다시 시도할 때 `retry=True`를 사용할 수 있습니다.
 - `retranscribe_audio`는 선택한 녹음을 현재 설정 모델로 다시 전사하고, 원본 SHA-256이 일치하는 기존 TXT 또는 선택한 Markdown(`output_format="md"`)의 내용만 갱신합니다. 같은 Drive 파일 ID와 링크가 유지됩니다. 새 전사에 OpenAI API 사용료가 발생합니다.
@@ -101,7 +123,7 @@ scribeflow transcribe '파일_ID' --json
 ## 원문 보존과 오디오 처리
 
 - **본문에는 인식된 발언과 원본 오디오의 시간 범위를 출력**합니다. 문단 구분과 공백을 정리합니다. TXT·MD 끝에는 원본 파일명, 음성 길이, 원본 크기(바이트), 감지 언어 목록, API 공급자, 요청 모델 ID, 공개 스냅샷, UTC 전사 완료 시각, ScribeFlow 버전을 기록합니다. `gpt-transcribe`의 스냅샷은 `미공개`로 표시합니다. 감지 언어는 API가 보고한 언어 코드를 구간 순서로 모아 중복을 제거하며, 보고된 코드가 없으면 `확인 불가`로 표시합니다. 원본의 SHA-256은 기존과 같은 형식으로 마지막 줄에 기록합니다. 본문 SHA-256도 메타데이터에 기록해 이후 수동 편집 여부를 확인합니다.
-- SHA-256은 파일명·Drive 파일 ID가 달라져도 **동일한 바이트의 음성 파일인지** 비교할 수 있습니다. Drive가 해시를 제공하면 원본 전체를 다시 내려받지 않고 검증합니다. 다만 파일 재인코딩 시 값이 달라지며, 해시 일치는 전사문 발언 내용의 정확성을 증명하지 않습니다.
+- SHA-256은 파일명·Drive 파일 ID가 달라져도 **동일한 바이트의 음성 파일인지** 비교할 수 있습니다. 공식 MCP에서 제공하지 않는 원본 SHA-256은 선택된 음성 파일을 다운로드하여 계산합니다. 다만 파일 재인코딩 시 값이 달라지며, 해시 일치는 전사문 발언 내용의 정확성을 증명하지 않습니다.
 - **지원 입력 형식:** `.flac`, `.mp3`, `.mp4`, `.mpeg`, `.mpga`, `.m4a`, `.ogg`, `.wav`, `.webm` (대소문자 구분 없음). Google Drive 파일 스캔·파일 ID 처리·전사 엔진이 같은 목록을 사용합니다. `.aac`, `.qta`, `.opus`, `.wma` 등은 자동으로 손실 변환하지 않고 명확히 거부합니다.
 - **원본 음성 보존:** 지원 형식이고 원본 크기가 25MB 이하이면 변환·분할 없이 그대로 OpenAI API에 전달합니다. 파일 크기가 초과할 때만 FFmpeg 스트림 복사(`-c:a copy`)로 원래 압축된 오디오를 유지하며 독립적으로 재생 가능한 조각을 만듭니다. 각 조각의 실제 크기를 API 호출 전에 검사하고, 크면 길이를 줄여 다시 분할합니다. 손실 재인코딩은 자동으로 하지 않습니다. 지원하지 않는 형식은 안내 후 중단합니다.
 - 한 번에 전사하면 본문 앞에 `[00:00:00–00:08:24]`처럼 녹음 전체의 범위를 표시합니다. 분할해서 전사하면 발언이 있는 각 조각의 본문 앞에 원본 기준 범위를 표시합니다.

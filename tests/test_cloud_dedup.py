@@ -23,6 +23,7 @@ class FakeClaims:
         self.lock = threading.Lock()
         self.documents = {}
         self.results = {}
+        self.pending = {}
         self.revision = 0
 
     def _snapshot(self, value):
@@ -73,6 +74,9 @@ class FakeClaims:
 
     def read_result(self, execution):
         return self.results.get(execution)
+
+    def read_pending(self, execution):
+        return self.pending.get(execution)
 
 
 FILE_ID = "file_" + "a" * 26
@@ -182,6 +186,35 @@ class DeduplicationTests(unittest.TestCase):
             self.start(FILE_ID, retry=True)["status"], "submitted",
         )
         self.assertEqual(self.backend.start.call_count, 2)
+
+    def test_paid_publication_pending_blocks_even_explicit_inference_retry(self):
+        self.start(FILE_ID)
+        self.backend.status.return_value = {"status": "completed", "operation": OPERATION, "execution": "execution-a"}
+        self.claims.results["execution-a"] = ("google-a", {"result": "publication_pending", "output_format": "txt"})
+        self.claims.pending["execution-a"] = {"fields": {"owner": {"stringValue": "google-a"},
+            "state": {"stringValue": "ready"}, "expires_unix": {"integerValue": "4102444800"},
+            "draft": {"stringValue": "encrypted-private-data"}}}
+        repeated = self.start(FILE_ID, retry=True)
+        self.assertEqual(repeated["status"], "publication_pending")
+        self.assertTrue(repeated["publication_recovery_only"])
+        self.assertNotIn("encrypted-private-data", str(repeated))
+        self.backend.start.assert_called_once()
+        status = self.jobs.status(OPERATION, owner="google-a")
+        self.assertEqual(status["result"], "publication_pending")
+        self.assertNotIn("encrypted-private-data", str(status))
+        self.claims.pending["execution-a"] = {"fields": {"owner": {"stringValue": "google-a"},
+            "state": {"stringValue": "done"}, "result": {"stringValue": '{"status":"created","transcript_file_id":"output-id"}'}}}
+        self.assertEqual(self.jobs.status(OPERATION, owner="google-a")["result"], "created")
+
+    def test_marker_without_receipt_blocks_paid_retry_and_hides_other_owner(self):
+        self.start(FILE_ID)
+        self.backend.status.return_value = {"status": "failed", "operation": OPERATION, "execution": "execution-a"}
+        self.claims.pending["execution-a"] = {"fields": {"owner": {"stringValue": "google-a"},
+            "state": {"stringValue": "inference_started"}, "expires_unix": {"integerValue": "4102444800"}}}
+        self.assertEqual(self.start(FILE_ID, retry=True)["status"], "publication_inference_unconfirmed")
+        other = self.start(FILE_ID, retry=True, owner="google-b", drive_envelope="encrypted-b")
+        self.assertNotIn("operation", other)
+        self.backend.start.assert_called_once()
 
     def test_uncertain_network_response_does_not_auto_resubmit(self):
         self.backend.start.side_effect = TimeoutError("unknown Cloud Run result")

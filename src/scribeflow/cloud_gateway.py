@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import logging
 import os
 from typing import Literal
+from fastmcp import Context
 
 from .cloud_dedup import DeduplicatingCloudRunJobs, FirestoreJobClaims
 from .cloud_run import _FILE_ID, CloudRunJobs, CloudRunTarget
+from .cloud_transfer import MAX_CLOUD_AUDIO_BYTES, remote_transfer_enabled
+from .cloud_publication import CloudPublicationStore, approval_prompt, approval_reply, resume_publication
+from .drive_mcp import DriveApprovalChallenge, DriveMCP, PROTOCOL_VERSION
+from mcp.types import InputRequiredResult
 from .engine import SUPPORTED_AUDIO_SUFFIXES
 from .linked_drive import (
     DRIVE_SCOPE,
@@ -52,6 +58,32 @@ def _require_owner(allowed_email: str | set[str]):
     return token
 
 
+def _host_approval_handler(ctx: Context, host_loop):
+    """Relay a real Google form to the host, never an agent-supplied approval."""
+    from fastmcp.client.elicitation import ElicitResult
+
+    async def ask(message, response_type, params, context):
+        schema = params.model_dump(by_alias=True).get("requestedSchema", {})
+        properties = schema.get("properties", {})
+        choice = properties.get("approval_choice", {})
+        values, labels = choice.get("enum", []), choice.get("enumNames", [])
+        if (set(properties) != {"approval_choice"} or not values or len(values) != len(labels)
+                or not all(isinstance(v, str) and isinstance(label, str) for v, label in zip(values, labels))):
+            return ElicitResult(action="decline")
+        options = {value: {"title": label} for value, label in zip(values, labels)}
+        future = asyncio.run_coroutine_threadsafe(ctx.elicit(message, options, response_title=choice.get("title")), host_loop)
+        try:
+            answer = await asyncio.wait_for(asyncio.wrap_future(future), timeout=120)
+        except Exception:
+            future.cancel()
+            return ElicitResult(action="decline")
+        if answer.action != "accept" or answer.data not in values:
+            return ElicitResult(action="decline")
+        return ElicitResult(action="accept", content={"approval_choice": answer.data})
+
+    return ask
+
+
 def _oauth_store(project: str):
     """Use Firestore native TTL while keeping the SDK's existing record format."""
     from datetime import datetime
@@ -86,6 +118,7 @@ def create_server():
     from fastmcp.server.auth.providers.google import GoogleProvider
     from key_value.aio.wrappers.encryption import FernetEncryptionWrapper
     from mcp.types import ToolAnnotations
+    from mcp.server.request_state import RequestStateSecurity
 
     # Cloud Run scales to zero; OAuth registrations and tokens must persist.
     origin = os.environ["SCRIBEFLOW_MCP_URL"].rstrip("/")
@@ -133,7 +166,16 @@ def create_server():
     backend = DeduplicatingCloudRunJobs(
         jobs, FirestoreJobClaims(os.environ["GOOGLE_CLOUD_PROJECT"], jobs.session),
     )
-    server = FastMCP("ScribeFlow", auth=auth)
+    # Keep the existing direct-MCP limit until a dedicated staging Job has
+    # passed real authentication and transfer validation. Enable both together.
+    transfer_options = {"max_audio_bytes": MAX_CLOUD_AUDIO_BYTES} if remote_transfer_enabled() else {}
+    # Cloud Run scales to zero. The SDK's default process-local state key
+    # would reject an approval returned after a cold start. Derive a distinct
+    # key from the existing stable OAuth seed; do not add another secret.
+    state_key = hashlib.sha256(b"scribeflow-mcp-request-state-v1:" + material).digest()
+    server = FastMCP("ScribeFlow", auth=auth, request_state_security=RequestStateSecurity(
+        keys=[state_key], ttl=24 * 60 * 60, audience=origin,
+    ))
 
     @server.tool(
         meta={"openai/profile": True},
@@ -154,7 +196,7 @@ def create_server():
         return {"picture": _require_owner(emails).claims.get("picture")}
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
-    def search_drive_files(
+    async def search_drive_files(
         name: str = "", page_token: str = "", drive_id: str = "", include_shared_drives: bool = True,
     ) -> dict:
         """List Drive files by name prefix or list all files. Use nextPageToken to continue.
@@ -162,22 +204,22 @@ def create_server():
         If incompleteSearch is true, list individual shared drives or set
         include_shared_drives=false for the personal and directly shared file view.
         """
-        return search_files(
+        return await asyncio.to_thread(search_files,
             DriveCredential.from_connection(_require_owner(emails)), name, page_token, drive_id,
             include_shared_drives=include_shared_drives,
         )
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
-    def list_google_shared_drives(page_token: str = "") -> dict:
+    async def list_google_shared_drives(page_token: str = "") -> dict:
         """List the shared drives this account can browse individually if global search is incomplete."""
-        return list_shared_drives(DriveCredential.from_connection(_require_owner(emails)), page_token)
+        return await asyncio.to_thread(list_shared_drives, DriveCredential.from_connection(_require_owner(emails)), page_token)
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
-    def check_drive_file(file_id: str) -> dict:
-        """Check a file's download and output folder permissions without transcribing."""
-        return check_file(DriveCredential.from_connection(_require_owner(emails)), file_id)
+    async def check_drive_file(file_id: str) -> dict:
+        """Check Google MCP metadata eligibility and output folder permissions without downloading or transcribing."""
+        return await asyncio.to_thread(check_file, DriveCredential.from_connection(_require_owner(emails)), file_id, **transfer_options)
 
-    def start(file_id, keywords, prompt, retry, language, *, replace_existing=False, transcript_file_id="", output_format="txt"):
+    async def start(file_id, keywords, prompt, retry, language, *, replace_existing=False, transcript_file_id="", output_format="txt"):
         token = _require_owner(emails)
         options = {}
         if transcript_file_id:
@@ -187,13 +229,17 @@ def create_server():
         if not _FILE_ID.fullmatch(file_id):
             raise ValueError("A valid Google Drive file ID is required")
         credential = DriveCredential.from_connection(token)
-        file = check_file(credential, file_id)
+        file = await asyncio.to_thread(check_file, credential, file_id, **transfer_options)
+        if file.get("download_blocker") == "mcp_size_limit":
+            raise ValueError("Google Drive MCP direct download is limited to 10 MB; large-file transfer is not yet validated")
+        if file.get("download_blocker") == "cloud_input_size_limit":
+            raise ValueError("Recording exceeds the reviewed 256 MiB Cloud Run input size limit")
         if not file["can_download"]:
             raise PermissionError("The connected account must be able to read the audio")
         if os.path.splitext(file["name"])[1].lower() not in SUPPORTED_AUDIO_SUFFIXES:
             raise ValueError("Select a supported audio file")
         options.update(owner=str(token.claims["sub"]), drive_envelope=credential.seal(file_id))
-        return backend.start(
+        return await asyncio.to_thread(backend.start,
             file_id, keywords=keywords, prompt=prompt, retry=retry, language=language,
             **({"output_format": output_format} if output_format != "txt" else {}),
             **({"replace_existing": True} if replace_existing else {}), **options,
@@ -214,15 +260,16 @@ def create_server():
             "unknown models and source mismatches are not overwritten by ordinary transcription. "
             "Concurrent requests for the same audio reuse the active job; later requests recheck current Drive/model state. "
             "Explicit retry=True is required to repeat a failed job or stale submission. "
+            "If the result requires publication recovery, do not submit another transcription; use publish_transcription. "
             "Do not retranscribe solely to convert an existing transcript to another format."
         ),
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True),
     )
-    def transcribe_audio(
+    async def transcribe_audio(
         file_id: str, keywords: list[str] | None = None, prompt: str = "",
         retry: bool = False, language: str = "auto", output_format: Literal["txt", "md"] = "txt",
     ) -> dict:
-        return start(file_id, keywords, prompt, retry, language, output_format=output_format)
+        return await start(file_id, keywords, prompt, retry, language, output_format=output_format)
 
     @server.tool(
         description=(
@@ -237,22 +284,56 @@ def create_server():
         ),
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True),
     )
-    def retranscribe_audio(
+    async def retranscribe_audio(
         file_id: str, keywords: list[str] | None = None, prompt: str = "",
         language: str = "auto", transcript_file_id: str = "", output_format: Literal["txt", "md"] = "txt",
     ) -> dict:
-        return start(
+        return await start(
             file_id, keywords, prompt, True, language, replace_existing=True,
             transcript_file_id=transcript_file_id, output_format=output_format,
         )
 
     @server.tool(
-        description="Check a submitted transcription without restarting it. Terminal results include the actual output format, Drive file ID and URL when available, or a safe failure code.",
+        description="Check a submitted transcription without restarting it. Terminal results include the actual output format, Drive file ID and URL when available, or a safe failure code. A publication_pending or publication_uncertain result requires publish_transcription, not another paid job.",
         annotations=ToolAnnotations(readOnlyHint=True),
     )
     def get_transcription_status(operation: str) -> dict:
         token = _require_owner(emails)
         return backend.status(operation, owner=str(token.claims["sub"]))
+
+    @server.tool(
+        description=("Finish publishing a previously completed transcription without any new audio inference. "
+                     "Only use for the user's original operation when publication recovery is indicated. "
+                     "Google may ask the user directly for permission. Never invent an approval. "
+                     "An uncertain write is checked read-only and is not repeated. Drafts expire after 24 hours."),
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True),
+    )
+    async def publish_transcription(operation: str, ctx: Context) -> dict | InputRequiredResult:
+        token = _require_owner(emails)
+        owner = str(token.claims["sub"])
+        credential = DriveCredential.from_connection(token)
+        state = await asyncio.to_thread(jobs.status, operation)
+        execution = state.get("execution")
+        if state.get("status") not in ("completed", "failed") or not execution:
+            raise ValueError("Only a finished transcription can be recovered")
+        store = CloudPublicationStore(backend.claims)
+        modern = getattr(ctx.request_context, "protocol_version", None) == PROTOCOL_VERSION
+        if not modern:
+            drive = DriveMCP(credential, elicitation_handler=_host_approval_handler(ctx, asyncio.get_running_loop()))
+            return await asyncio.to_thread(resume_publication, store, execution, owner, drive)
+        version, reply = None, None
+        if ctx.request_state is not None or ctx.input_responses is not None:
+            version, reply = approval_reply(ctx.request_state, ctx.input_responses, execution, owner)
+            if reply is None:
+                return {"ok": False, "status": "publication_approval_declined", "publication_recovery_only": True}
+        # A handler advertises form support to the SDK; the low-level call
+        # returns the real form rather than invoking the handler itself.
+        drive = DriveMCP(credential, elicitation_handler=_host_approval_handler(ctx, asyncio.get_running_loop()),
+                         defer_approval=True, approval_reply=reply)
+        try:
+            return await asyncio.to_thread(resume_publication, store, execution, owner, drive, approval_version=version)
+        except DriveApprovalChallenge as challenge:
+            return approval_prompt(challenge, execution, owner)
 
     return server
 

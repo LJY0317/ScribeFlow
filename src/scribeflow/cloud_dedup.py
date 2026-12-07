@@ -25,6 +25,7 @@ from .cloud_run import (
 
 COLLECTION = "scribeflow_job_claims"
 logger = logging.getLogger(__name__)
+_PUBLISHED_RESULTS = {"created", "replaced", "upgraded", "skipped_existing"}
 # A Cloud Run task times out after 45 minutes; an unknown submission must not be
 # retried automatically, including after this safety window.
 UNKNOWN_SUBMISSION_RETRY_SECONDS = 2 * 60 * 60
@@ -113,6 +114,13 @@ class FirestoreJobClaims:
     def _result_key(execution: str) -> str:
         return "result_" + hashlib.sha256(execution.encode()).hexdigest()
 
+    @staticmethod
+    def _pending_key(execution: str) -> str:
+        return "draft_" + hashlib.sha256(execution.encode()).hexdigest()
+
+    def read_pending(self, execution: str) -> dict | None:
+        return self.read(self._pending_key(execution))
+
     def write_result(self, execution: str, owner: str, result: dict) -> None:
         """One small receipt per execution, governed by the native Firestore TTL."""
         fields = _starting_document(int(time.time()), owner)["fields"]
@@ -174,6 +182,31 @@ class DeduplicatingCloudRunJobs:
         known_owner = self.claims.owns_operation(owner, operation)
         return self._with_result(self.backend.status(operation), owner=owner, require_receipt=not known_owner)
 
+    def _publication_document(self, state: dict, receipt=None) -> dict | None:
+        execution = state.get("execution")
+        if (not execution or state.get("status") not in ("completed", "failed")
+                or (receipt and receipt[1].get("result") in _PUBLISHED_RESULTS)):
+            return None
+        return self.claims.read_pending(execution)
+
+    @staticmethod
+    def _publication_summary(document: dict, owner: str) -> dict | None:
+        from .cloud_publication import pending_result, pending_state
+
+        fields = document["fields"]
+        if fields.get("owner", {}).get("stringValue") != owner:
+            return None
+        state = pending_state(document)
+        if state == "done":
+            saved = json.loads(fields["result"]["stringValue"])
+            result = {k: saved[k] for k in ("output_format", "model", "previous_model", "transcript_file_id") if k in saved}
+            result.update(result=saved["status"], transcript_url=saved.get("url"))
+            return result
+        summary = pending_result(state, fields.get("output_format", {}).get("stringValue"))
+        summary["result"] = summary.pop("status")
+        summary.pop("ok", None)
+        return summary
+
     def _with_result(self, state: dict, *, owner: str, require_receipt: bool = False) -> dict:
         result = dict(state)
         execution = result.pop("execution", None)
@@ -183,12 +216,32 @@ class DeduplicatingCloudRunJobs:
                 receipt = self.claims.read_result(execution)
             except Exception as exc:
                 logger.warning("Result receipt unavailable (%s)", type(exc).__name__)
-        if require_receipt and (receipt is None or receipt[0] != owner):
+        publication = None
+        try:
+            document = self._publication_document(state, receipt)
+            if document:
+                publication = self._publication_summary(document, owner)
+        except Exception as exc:
+            logger.warning("Publication receipt unavailable (%s)", type(exc).__name__)
+        if require_receipt and publication is None and (receipt is None or receipt[0] != owner):
             raise PermissionError("This operation does not belong to the connected account")
         if receipt is not None and receipt[0] == owner:
             result.update(receipt[1])
         elif execution and result.get("status") in ("completed", "failed"):
             result["result_available"] = False
+        if publication:
+            if result.get("result") != publication.get("result"):
+                result.pop("error_code", None)
+            result.update(publication)
+            result.pop("result_available", None)
+            if publication.get("result") in _PUBLISHED_RESULTS:
+                result["status"] = "completed"
+                result.pop("error_code", None)
+                result.pop("publication_recovery_only", None)
+        from .cloud_publication import PENDING_RESULTS
+        if result.get("result") in PENDING_RESULTS:
+            result["status"] = result["result"]
+            result["publication_recovery_only"] = True
         return result
 
     def _submit(
@@ -283,6 +336,19 @@ class DeduplicatingCloudRunJobs:
                         "retry_requires_confirmation": True,
                     }
                 state = current.get("status")
+                if state in ("completed", "failed") and current.get("execution"):
+                    from .cloud_publication import PENDING_RESULTS, pending_state
+
+                    # Even an explicit inference retry must not discard an
+                    # unpublished paid result. Read failures also fail closed.
+                    receipt = self.claims.read_result(current["execution"])
+                    draft = self._publication_document(current, receipt)
+                    draft_state = pending_state(draft)
+                    receipt_pending = bool(receipt and receipt[1].get("result") in PENDING_RESULTS)
+                    if draft_state not in (None, "done") or (receipt_pending and draft_state != "done"):
+                        details = self._publication_summary(draft, owner) if draft else None
+                        return {"status": (details or {}).get("result", "publication_recovery_required"),
+                                **visible_operation, "duplicate": True, "publication_recovery_only": True}
                 # A completed receipt is not the current Drive/model state.
                 # Recheck in the worker using its configured model and the
                 # actual transcript, without allowing concurrent paid jobs.

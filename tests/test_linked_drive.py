@@ -4,7 +4,6 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 
 from cryptography.fernet import Fernet
@@ -23,19 +22,58 @@ class LinkedDriveTests(unittest.TestCase):
         for token, drive_id in (("google-a", ""), ("google-b", DRIVE_ID)):
             auth = SimpleNamespace(scopes=[DRIVE_SCOPE], token=token, expires_at=time.time() + 3600)
             credential = DriveCredential.from_connection(auth)
-            with patch("scribeflow.linked_drive.urlopen") as urlopen:
-                urlopen.return_value.__enter__.return_value.read.return_value = (
-                    '{"files":[],"incompleteSearch":true,"nextPageToken":"more"}'
-                )
+            with patch("scribeflow.linked_drive.DriveMCP") as client:
+                client.return_value.search_page.return_value = {"files": [], "nextPageToken": "more"}
                 result = search_files(credential, "Owner's", "current", drive_id)
-            request = urlopen.call_args.args[0]
-            query = parse_qs(urlsplit(request.full_url).query)
-            self.assertEqual(request.get_header("Authorization"), f"Bearer {token}")
-            self.assertEqual(query["q"], ["trashed = false and name contains 'Owner\\'s'"])
-            self.assertEqual(query["pageToken"], ["current"])
-            self.assertEqual(query["corpora"], ["drive" if drive_id else "allDrives"])
+            query = "trashed = false and title contains 'Owner\\'s'"
+            if drive_id:
+                query += f" and '{drive_id}' in ancestors"
+            client.assert_called_once_with(credential)
+            client.return_value.search_page.assert_called_once_with(query, "current")
             self.assertEqual(result["nextPageToken"], "more")
-            self.assertTrue(result["incompleteSearch"])
+
+    def test_metadata_check_does_not_claim_download_was_verified(self):
+        from scribeflow.linked_drive import check_file
+        credential = DriveCredential("test", int(time.time()) + 3600)
+        with patch("scribeflow.linked_drive.DriveMCP") as client:
+            client.return_value.metadata.side_effect = [
+                {"id": FILE_ID, "title": "recording.m4a", "parentId": FOLDER_ID, "fileSize": "1024"},
+                {"id": FOLDER_ID, "mimeType": "application/vnd.google-apps.folder",
+                 "capabilities": {"canAddChildren": True}},
+            ]
+            result = check_file(credential, FILE_ID)
+        self.assertTrue(result["can_download"])
+        self.assertFalse(result["download_verified"])
+        self.assertTrue(result["can_save_transcript"])
+        client.return_value.download_to.assert_not_called()
+
+    def test_metadata_preflight_reports_direct_mcp_size_limit(self):
+        from scribeflow.drive_mcp import MAX_DIRECT_MCP_BYTES
+        from scribeflow.linked_drive import check_file
+        credential = DriveCredential("test", int(time.time()) + 3600)
+        with patch("scribeflow.linked_drive.DriveMCP") as client:
+            client.return_value.metadata.return_value = {
+                "id": FILE_ID, "title": "recording.m4a", "fileSize": str(MAX_DIRECT_MCP_BYTES + 1),
+            }
+            result = check_file(credential, FILE_ID)
+        self.assertFalse(result["can_download"])
+        self.assertEqual(result["download_blocker"], "mcp_size_limit")
+        client.return_value.download_to.assert_not_called()
+
+    def test_remote_cli_preflight_only_accepts_reviewed_size(self):
+        from scribeflow.cloud_transfer import MAX_CLOUD_AUDIO_BYTES
+        from scribeflow.linked_drive import check_file
+        credential = DriveCredential("synthetic", int(time.time()) + 3600)
+        with patch("scribeflow.linked_drive.DriveMCP") as client:
+            for size, permitted in ((68_470_744, True), (MAX_CLOUD_AUDIO_BYTES, True),
+                                    (MAX_CLOUD_AUDIO_BYTES + 1, False), (0, False)):
+                client.return_value.metadata.return_value = {"id": FILE_ID, "title": "sample.m4a", "fileSize": str(size)}
+                result = check_file(credential, FILE_ID, max_audio_bytes=MAX_CLOUD_AUDIO_BYTES)
+                self.assertEqual(result["can_download"], permitted)
+                self.assertFalse(result["download_verified"])
+                if size > MAX_CLOUD_AUDIO_BYTES:
+                    self.assertEqual(result["download_blocker"], "cloud_input_size_limit")
+            client.return_value.download_to.assert_not_called()
 
     def test_worker_uses_only_the_job_accounts_token_and_private_directory(self):
         key = Fernet.generate_key().decode()

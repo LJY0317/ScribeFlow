@@ -15,7 +15,7 @@ from filelock import FileLock
 from scribeflow.cache import MAX_AGE_SECONDS, cache_stats, clean_cache, download_workspace
 from scribeflow.pipeline import (
     _drive_file_id, assemble_transcript, cache_root, paths_for,
-    resolve_source, run_rclone, scan_drive, transcribe,
+    transcribe,
 )
 from scribeflow.provenance import (
     TranscriptMetadata,
@@ -37,49 +37,6 @@ class FilePathTests(unittest.TestCase):
             with patch.dict("os.environ", {"SCRIBEFLOW_CACHE_DIR": directory}):
                 self.assertEqual(cache_root(), Path(directory).resolve())
 
-    def test_scan_returns_only_audio_missing_transcript(self):
-        audio_hash = hashlib.sha256(b"test-audio").hexdigest()
-        entries = [
-            {"Path": "example/recording.m4a", "MimeType": "audio/x-m4a", "Size": 1024, "ID": "a", "Hashes": {"sha256": audio_hash}},
-            {"Path": "example/recording.txt", "MimeType": "text/plain", "ID": "b"},
-            {"Path": "example/lecture.m4a", "MimeType": "audio/x-m4a", "Size": 2048, "ID": "c"},
-            {"Path": "example/notes.pdf", "MimeType": "application/pdf", "ID": "d"},
-        ]
-        def fake_rclone(*args):
-            content = json.dumps(entries) if args[0] == "lsjson" else stamp_transcript("녹취록\n", audio_hash)
-            return type("R", (), {"stdout": content})()
-        with patch("scribeflow.pipeline.run_rclone", side_effect=fake_rclone):
-            result = scan_drive("gdrive:", recursive=True)
-        self.assertEqual(result["total_audio"], 2)
-        self.assertEqual(result["already_transcribed"], 1)
-        self.assertEqual(result["untranscribed_count"], 1)
-        self.assertEqual(result["untranscribed"][0]["source"], "gdrive:example/lecture.m4a")
-
-    def test_model_inventory_uses_txt_footers_and_reports_legacy_as_unknown(self):
-        sha = hashlib.sha256(b"audio").hexdigest()
-        metadata = TranscriptMetadata("new.m4a", 5, 10, "OpenAI", "model-old", datetime.now(timezone.utc))
-        entries = [
-            {"Path": name + ".m4a", "ID": name + "-audio", "Hashes": {"sha256": sha}}
-            for name in ("legacy", "new")
-        ] + [{"Path": name + ".txt", "ID": name + "-txt"} for name in ("legacy", "new")]
-        with patch("scribeflow.pipeline.run_rclone") as rclone:
-            def reply(*args):
-                if args[0] == "lsjson":
-                    return type("R", (), {"stdout": json.dumps(entries)})()
-                details = metadata if args[1] == "gdrive:new.txt" else None
-                return type("R", (), {"stdout": stamp_transcript("본문", sha, details)})()
-
-            rclone.side_effect = reply
-            result = scan_drive("gdrive:", include_models=True)
-        legacy, current = result["transcribed"]
-        self.assertIsNone(legacy["model"])
-        self.assertEqual(current["drive_file_id"], "new-audio")
-        self.assertEqual(current["model"]["model_id"], "model-old")
-        self.assertIsNone(current["model"]["snapshot"])
-        self.assertEqual(result["model_counts"], [
-            {"model_id": None, "count": 1}, {"model_id": "model-old", "count": 1},
-        ])
-
     def test_local_same_folder_and_stem(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "녹음.m4a"
@@ -88,54 +45,26 @@ class FilePathTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 paths_for(str(source), str(Path(directory).parent / "other.txt"))
 
-    def test_remote_relative_paths(self):
-        self.assertEqual(
-            paths_for("gdrive:모임/녹음.m4a").transcript,
-            "gdrive:모임/녹음.txt",
-        )
-        for path in ("gdrive:../other.m4a", "gdrive:folder/../other.m4a"):
-            with self.subTest(path=path), self.assertRaises(ValueError):
-                paths_for(path)
-        with self.assertRaises(ValueError):
-            paths_for("gdrive:모임/녹음.m4a", "gdrive:다른폴더/다른이름.txt")
-
-    def test_optional_drive_scope(self):
-        with patch.dict("os.environ", {"SCRIBEFLOW_DRIVE_ROOT_FOLDER_ID": ""}):
-            with patch("scribeflow.pipeline.shutil.which", return_value="rclone"):
-                with patch("scribeflow.pipeline.subprocess.run") as runner:
-                    run_rclone("lsf", "gdrive:")
-                    self.assertNotIn("--drive-root-folder-id", runner.call_args.args[0])
-
-    def test_url_id_resolution(self):
+    def test_drive_id_and_url_resolution(self):
         file_id = "synthetic_drive_audio_file_0000001"
         self.assertEqual(_drive_file_id(f"https://drive.google.com/file/d/{file_id}/view"), file_id)
         self.assertEqual(_drive_file_id(f"https://drive.google.com/open?id={file_id}"), file_id)
         self.assertEqual(_drive_file_id(file_id), file_id)
         self.assertIsNone(_drive_file_id("/private/var/audio.m4a"))
-        response = type("R", (), {"stdout": json.dumps([
-            {"ID": file_id, "Path": "example/recording.m4a", "MimeType": "audio/x-m4a"}
-        ])})()
-        with patch.dict(os.environ, {"SCRIBEFLOW_DRIVE_ROOT_FOLDER_ID": "example_folder"}):
-            with patch("scribeflow.pipeline.run_rclone", return_value=response):
-                self.assertEqual(resolve_source(file_id), "gdrive:example/recording.m4a")
-                self.assertEqual(
-                    paths_for(f"https://drive.google.com/file/d/{file_id}/view").transcript,
-                    "gdrive:example/recording.txt",
-                )
+        with patch("scribeflow.pipeline.local_drive") as drive:
+            drive.return_value.metadata.return_value = {"id": file_id, "title": "recording.m4a"}
+            result = paths_for(file_id)
+        self.assertEqual(result.source, f"https://drive.google.com/file/d/{file_id}/view")
+        self.assertEqual(result.transcript, "recording.txt")
+        self.assertTrue(result.remote)
+        drive.return_value.metadata.assert_called_once_with(file_id)
 
-    def test_shared_with_me_audio_stays_in_shared_scope(self):
-        file_id = "shared_drive_audio_file_00001"
-        response = type("R", (), {"stdout": json.dumps([
-            {"ID": file_id, "Path": "Shared folder/recording.m4a", "MimeType": "audio/x-m4a"}
-        ])})()
-        with patch.dict(os.environ, {
-            "SCRIBEFLOW_DRIVE_ROOT_FOLDER_ID": "",
-            "RCLONE_DRIVE_SHARED_WITH_ME": "",
-        }):
-            os.environ.pop("RCLONE_DRIVE_SHARED_WITH_ME")
-            with patch("scribeflow.pipeline.run_rclone", return_value=response):
-                self.assertEqual(resolve_source(file_id), "gdrive:Shared folder/recording.m4a")
-            self.assertEqual(os.environ["RCLONE_DRIVE_SHARED_WITH_ME"], "true")
+    def test_old_path_is_rejected_before_model_or_network(self):
+        with patch("scribeflow.pipeline.local_drive") as drive:
+            with self.assertRaises(ValueError):
+                transcribe("gdrive:folder/recording.m4a")
+            drive.assert_not_called()
+
 
 def mocked_engine(source, directory, **kwargs):
     directory.mkdir(parents=True, exist_ok=True)
@@ -190,14 +119,12 @@ class PipelineTests(unittest.TestCase):
                     transcribe(str(audio), keywords=("<invalid>",))
                 engine.assert_not_called()
 
-    def test_drive_id_delegates_to_cloud_workflow_without_rclone_file_io(self):
+    def test_drive_id_delegates_to_common_mcp_workflow(self):
         audio_id = "audio_test_123456789012345"
         transcript_id = "transcript_test_123456789012"
         with tempfile.TemporaryDirectory() as directory, \
-             patch.dict(os.environ, {"SCRIBEFLOW_DRIVE_ROOT_FOLDER_ID": ""}), \
              patch("scribeflow.pipeline.cache_root", return_value=Path(directory)), \
-             patch("scribeflow.pipeline._LocalDriveCredential", return_value=object()) as credential, \
-             patch("scribeflow.pipeline.run_rclone") as rclone, \
+             patch("scribeflow.pipeline.local_drive") as local, \
              patch("scribeflow.drive_transcription.transcribe_drive", return_value={
                  "ok": True, "status": "upgraded", "transcript_file_id": transcript_id,
                  "url": "https://drive.google.com/file/d/" + transcript_id + "/view",
@@ -205,29 +132,21 @@ class PipelineTests(unittest.TestCase):
             result = transcribe(audio_id)
             self.assertEqual(result["status"], "upgraded")
             self.assertEqual(result["transcript_file_id"], transcript_id)
-            self.assertIsNone(result["transcript"])
-            self.assertEqual(drive.call_args.args[:2], (credential.return_value, audio_id))
+            self.assertEqual(drive.call_args.args[:2], (local.return_value.credential, audio_id))
             self.assertFalse(drive.call_args.args[2].exists())
-            rclone.assert_not_called()
+            self.assertEqual(drive.call_args.kwargs["elicitation_handler"], local.return_value.elicitation_handler)
+            self.assertEqual(drive.call_args.kwargs["binary_transfer"], local.return_value.binary_transfer)
 
-    def test_drive_path_resolves_id_then_delegates_and_preserves_custom_output(self):
-        voice = "gdrive:example/recording.m4a"
-        output = "gdrive:example/selected.md"
+    def test_drive_custom_output_filename_is_passed_to_shared_workflow(self):
         audio_id = "audio_test_123456789012345"
         with tempfile.TemporaryDirectory() as directory, \
              patch("scribeflow.pipeline.cache_root", return_value=Path(directory)), \
-             patch("scribeflow.pipeline._LocalDriveCredential", return_value=object()), \
-             patch("scribeflow.pipeline.run_rclone", return_value=type("R", (), {
-                 "stdout": json.dumps({"ID": audio_id, "IsDir": False}),
-             })()) as rclone, \
+             patch("scribeflow.pipeline.local_drive"), \
              patch("scribeflow.drive_transcription.transcribe_drive", return_value={
                  "ok": True, "status": "created", "transcript_name": "selected.md",
-                 "transcript_parent_id": "parent", "source_parent_id": "parent",
              }) as drive:
-            result = transcribe(voice, output, output_format="md")
-            self.assertEqual(result["transcript"], output)
-            rclone.assert_called_once_with("lsjson", voice, "--stat")
-            self.assertEqual(drive.call_args.args[1], audio_id)
+            result = transcribe(audio_id, "selected.md", output_format="md")
+            self.assertEqual(result["transcript"], "selected.md")
             self.assertEqual(drive.call_args.kwargs["output_name"], "selected.md")
 
     def test_local_known_model_upgrade_preserves_existing_format_and_then_reuses(self):

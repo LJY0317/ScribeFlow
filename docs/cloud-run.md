@@ -23,9 +23,19 @@ cd ~/ScribeFlow
 
 ## 2. Google Drive 접근
 
-원격 MCP는 사용자가 ChatGPT에서 연결한 Google 계정의 OAuth 권한으로 Drive API에 직접 접근합니다. 별도 rclone 설치·인증 파일·고정 Drive 계정 설정은 필요 없습니다. 배포 스크립트가 Google Drive API를 활성화하며, Google Auth Platform의 데이터 액세스에서 `https://www.googleapis.com/auth/drive` 범위를 설정합니다. 원본 다운로드와 최종 전사문 저장·갱신에는 해당 계정의 실제 Drive 권한이 필요합니다.
+원격 MCP는 ChatGPT에서 연결한 Google 계정의 OAuth 권한으로 공식 Google Drive MCP를 호출합니다. 배포 스크립트가 Drive API 및 drivemcp.googleapis.com을 활성화합니다. Google Auth Platform에서 https://www.googleapis.com/auth/drive 범위를 설정하고 AI 에이전트용 OAuth 클라이언트를 사용합니다. 실제 접근은 Google의 파일 권한 및 추가 승인 조건을 따릅니다.
 
-로컬 CLI에서도 동일한 Drive API 전사 코드를 사용하며, rclone은 로컬 OAuth 연결과 경로·폴더 탐색에만 필요합니다. [README의 연결 방법](../README.md)을 참고하세요.
+로컬 CLI도 동일한 Drive 전사 코드를 사용하며, 음성은 공식 Workspace CLI로 다운로드합니다. 직접 REST 및 rclone fallback은 없습니다. [README의 연결 방법](../README.md)을 참고하세요.
+
+**전환 검증 상태:** 로컬 OAuth 및 실제 MCP 파일 조회·검색·작은 파일 다운로드·MD 생성과 조건부 갱신을 검증했습니다. 공식 MCP 서버는 10 MB 초과 다운로드를 거부합니다. 로컬 공통 전사 코드에서는 공식 Workspace CLI로 68,470,744바이트 다운로드를 검증했습니다. 원격에서는 안전한 CLI 인증 및 사용자 승인·재개를 검증하기 전에는 기존 운영 버전을 교체하지 않습니다. 원격 후보에는 전사 전 작업 기록, 암호화된 전사문 임시 보관, 승인 후 저장 재개 및 불확실한 쓰기의 읽기 전용 대조를 구현했습니다. 호스트의 실제 사용자 승인 지원과 실서비스 재개는 아직 검증하지 않았으며, 원격 다운로드의 안전한 인증과 함께 검증 후 배포합니다.
+
+### 원격 대용량 전송 후보 (운영 미활성)
+
+원격 후보는 공식 gwscli의 외부 단기 토큰 인증 기능을 활용합니다. 새로운 장기 CLI 로그인이나 refresh token 저장소는 만들지 않습니다. 검토·승인된 전용 Linux x86_64, 비루트, 단일 컨테이너, 단일 태스크, 재시도 0회의 Job에서만 활성화를 검토합니다. 환경변수 검사는 안전한 운영 설정을 보조할 뿐 격리 자체를 보증하지 않습니다. 토큰은 동일 Job의 프로세스 인수에 존재하므로 내부 프로세스 목록에 노출될 위험은 남습니다. 이 OAuth 토큰은 실제 Drive 범위 자체가 읽기 전용으로 축소된 것이 아닙니다. 코드가 명령과 파일 ID를 제한하더라도 유출된 토큰의 Google 권한까지 줄어들지는 않습니다. 해당 위험을 승인 및 실환경 검증하기 전에는 Gateway와 Worker 모두의 SCRIBEFLOW_REMOTE_TRANSFER 설정을 비워 둡니다.
+
+후보는 기존 2 GiB 메모리를 유지하고 256 MiB 입력 상한을 적용합니다. 실제 상한과 실행 시간은 검증 후 조정합니다. 공식 Linux 바이너리를 작업 전용 임시 경로에서 받아 검토한 크기 및 SHA-256을 확인한 뒤 실행합니다. 공개 이미지에는 Google 바이너리를 재배포하지 않습니다. 다운로드 URL은 가변 릴리스이므로 Google이 버전을 갱신하면 체크섬 불일치로 작업이 중단됩니다. 실제 운영 전 공식 버전 고정 배포 경로나 재배포 조건을 확인해 유지보수 방식을 결정해야 합니다. GitHub Actions의 수동 빌드에서 인증 없이 바이너리와 명령 인터페이스를 검증할 수 있습니다. 이 시험은 실제 OAuth 대용량 다운로드나 승인 재개를 보증하지 않습니다.
+
+운영 전 필수 확인: 새 Remote OAuth의 회전된 비밀값과 신규 사용자 동의, staging 서비스·Job 격리 및 접근 권한, 실제 공식 CLI 다운로드의 크기·ETag·SHA-256 검증, Google 승인 전달·전사문 복구, 데이터 연결 해제 시 임시 기록 처리, 비용 및 기존 서비스 회귀 검증. 실패 시 기존 운영 버전 유지. rclone/직접 Drive REST를 자동으로 재도입하지 않습니다.
 
 ## 3. OpenAI API 키 등록
 
@@ -53,7 +63,7 @@ echo "OAuth redirect: $URL/auth/callback"
 ```
 
 1. [Google Auth Platform](https://console.cloud.google.com/auth/overview)의 브랜딩·대상(Audience)을 설정합니다. 개인 Google 계정은 External/외부를 선택하고, 앱이 테스트 상태라면 **ScribeFlow 로그인용 Google 계정을 테스트 사용자로 추가**합니다.
-2. 클라이언트 → 클라이언트 만들기 → **웹 애플리케이션**을 선택합니다. 이름은 예: `ScribeFlow`. 승인된 JavaScript 원본은 필수가 아닙니다. Google 제공 MCP 도구용 AI 에이전트 옵션도 필요하지 않습니다.
+2. 클라이언트 → 클라이언트 만들기 → **웹 애플리케이션**을 선택합니다. 이름은 예: `ScribeFlow`. 승인된 JavaScript 원본은 필수가 아닙니다. **AI 기반 에이전트에 이 클라이언트 사용** 옵션을 활성화합니다. 기존 클라이언트를 수정한 경우에도 공식 MCP 호출로 실제 에이전트 인증 가능 여부를 확인해야 합니다.
 3. **승인된 리디렉션 URI**에는 출력된 `$URL/auth/callback` 주소를 정확히 등록하고 저장합니다. 이것은 ChatGPT의 MCP 주소가 **아닙니다**.
 4. 발급된 Client ID와 **실제 OAuth 로그인을 허용할 Google 계정 이메일**을 다음 환경변수로 설정하고, Client Secret은 Secret Manager에 저장합니다.
 
@@ -119,9 +129,9 @@ Google Docs·Sheets·Slides 편집 및 파일 형식 변환은 기존 Google Dri
 
 **모델 변경(관리자용):** Cloud Run 콘솔에서 `scribeflow-transcribe` Job의 환경변수 `SCRIBEFLOW_TRANSCRIPTION_MODEL`에 해당 OpenAI 전사 API에서 사용할 모델 ID를 설정합니다. 기본값은 `gpt-transcribe`입니다. 현재 SDK의 전사 API·언어 및 키워드 매개변수와 호환되는 모델을 지정하세요. 고정 스냅샷 ID가 제공되면 직접 설정할 수 있습니다. 다음 실행부터 적용되며 모델 변경 자체로 전체 Drive를 갱신하지 않습니다. 사용자가 특정 파일의 전사를 요청하면 공통 정책에서 명시한 상위 모델 관계를 확인해 갱신합니다. 알려지지 않은 모델 변경은 품질 확인 후 명시적으로 재전사를 요청하세요. 모델 ID와 스냅샷이 같은 전사본의 내부 변경 이력은 TXT에서 판별할 수 없습니다.
 
-**Drive 파일 식별:** 원격 MCP는 원본 ID로 다운로드하고, 원본의 실제 부모 ID로 신규 전사문을 저장하거나 지정한 전사문 ID로 갱신합니다. 이름만으로 중복 파일을 선택하지 않습니다. 로컬 CLI도 같은 `drive_transcription.transcribe_drive` 코드와 Drive API를 사용합니다. rclone은 로컬 OAuth와 경로 탐색에만 쓰이며 파일 전송·갱신 대체 경로는 없습니다. 두 모드 모두 게시 전 원본·갱신 대상의 변경을 확인합니다.
+**Drive 파일 식별:** 원격 MCP와 로컬 CLI는 같은 공식 Drive MCP 코드를 사용합니다. 원본 ID, 실제 부모 ID, 기존 전사문 ID를 사용하며 이름만으로 중복 파일을 선택하지 않습니다. 선택된 원본의 SHA-256을 직접 계산하고 ETag로 원본 및 갱신 대상의 변경 여부를 확인합니다. REST 또는 rclone 대체 경로는 없습니다.
 
-**중복 실행과 결과:** 기존 `scribeflow-oauth` 데이터베이스의 `scribeflow_job_claims`에 원본 ID의 해시, 작업 ID·형식·소유자와 실행별 최소 결과(파일 ID, 형식, 모델 또는 오류 코드)를 기록합니다. Worker에는 이 전용 DB에 한정된 권한을 부여합니다. 결과와 예약은 7일 후 만료되며 Firestore 기본 TTL이 물리적으로 삭제합니다. OAuth 저장소는 SDK가 정한 유효기간을 네이티브 타임스탬프로도 기록해 미사용 기간에도 만료 문서를 자동 삭제합니다. 유효한 인증 및 등록 정보는 유지합니다. TTL 삭제는 무료 할당량과 별개로 과금되며 보통 만료 후 24시간 이내 실행됩니다. 녹음 내용·인증 토큰은 결과 기록에 저장하지 않습니다. [Firestore 할당량](https://docs.cloud.google.com/firestore/quotas)
+**중복 실행과 결과:** 기존 `scribeflow-oauth` 데이터베이스의 `scribeflow_job_claims`에 원본 ID의 해시, 작업 ID·형식·소유자와 실행별 최소 결과(파일 ID, 형식, 모델 또는 오류 코드)를 기록합니다. Worker에는 이 전용 DB에 한정된 권한을 부여합니다. 결과와 예약은 7일 후 만료되며 Firestore 기본 TTL이 물리적으로 삭제합니다. OAuth 저장소는 SDK가 정한 유효기간을 네이티브 타임스탬프로도 기록해 미사용 기간에도 만료 문서를 자동 삭제합니다. 유효한 인증 및 등록 정보는 유지합니다. TTL 삭제는 무료 할당량과 별개로 과금되며 보통 만료 후 24시간 이내 실행됩니다. 녹음 파일·인증 토큰은 결과 기록에 저장하지 않습니다. 전사 완료 직후의 저장 실패에 대비해 동일 컬렉션에 실행별 임시 기록을 사용합니다. 전사 호출 전에 중복 비용 방지 표식을 만들고, 완료된 텍스트 및 원본 ETag·대상 파일 ID/기존 본문 해시만 별도 파생 키로 암호화하여 24시간 보관합니다(직렬화된 데이터 500 KB 상한, 만료 즉시 복호화 금지, 실제 삭제는 Firestore TTL 일정에 따름). 정상 저장 또는 정확한 기존 바이트 확인 후 암호문을 제거하고 최소 영수증만 남깁니다. 원격에서 추가 승인이 필요한 작업은 실제 사용자 UI가 지원되는 경우 publish_transcription(operation)으로 재개합니다. 최신 MCP 프로토콜에서는 Google의 원본 폼과 요청 상태를 유지하며 계정·실행·문서 버전·원본 인수 해시에 바인딩된 암호화 상태를 사용합니다. 서버 재시작에도 SDK의 상태 키가 유지되며, 변경된 인수에는 기존 승인을 적용하지 않습니다. 기존 프로토콜의 대화형 승인도 지원하고, 지원하지 않는 호스트에서는 임의 승인하지 않습니다. 실제 사용자 호스트와 다수의 연속 읽기 승인, 전사 전 읽기 승인 재개는 아직 검증되지 않았습니다. 불확실한 쓰기는 조회·비교만 하며 재실행하지 않습니다. 이 구조는 작업당 소수의 Firestore 추가 읽기·쓰기를 사용하며 새 데이터베이스나 상시 서버는 필요하지 않습니다. [Firestore 할당량](https://docs.cloud.google.com/firestore/quotas)
 
 완료된 실행 이후의 새 요청도 Cloud Run 작업 하나를 생성해 현재 상태를 확인합니다. 일반 전사 요청은 공통 모델 갱신 정책에 해당하는 기존 TXT·MD만 갱신하고 그 외에는 보호합니다. 이전 작업의 상태 조회가 불가능할 때에는 최소 2시간 후에 명시적 재시도 또는 재전사가 가능합니다.
 
@@ -129,9 +139,9 @@ ID는 `https://drive.google.com/file/d/FILE_ID/view`에서 확인합니다. MCP 
 
 **실전 검증 방법:** 원본 음성만 있고 동명 TXT가 없는 파일로 전사 요청 → `completed` 확인 → 원본 Drive 폴더의 **새 TXT 파일 ID·생성시각·본문** 확인. 기존 TXT를 시험 삼아 제거한다면 **휴지통으로 이동**해 복구 가능한 상태로 두세요. 실제 API 호출은 비용이 발생합니다.
 
-**검증 사실(2026-11-13):** 공유받은 Drive 폴더의 M4A 약 0.84MB와 일반 Drive의 M4A 약 68MB에서 기존 TXT를 휴지통으로 옮긴 뒤 새 TXT가 생성됐습니다. Linux CI의 Python 테스트 및 Docker 빌드도 통과했습니다. Windows 로컬 CLI 및 각 모바일 ChatGPT 앱은 별도 실기 검증 전입니다.
+**이전 REST 기반 릴리스 검증 사실(2026-11-13):** 공유받은 Drive 폴더의 M4A 약 0.84MB와 일반 Drive의 M4A 약 68MB에서 기존 TXT를 휴지통으로 옮긴 뒤 새 TXT가 생성됐습니다. Linux CI의 Python 테스트 및 Docker 빌드도 통과했습니다. Windows 로컬 CLI 및 각 모바일 ChatGPT 앱은 별도 실기 검증 전입니다.
 
-**기존 배포 업데이트:** 새 Cloud Shell이나 로컬 체크아웃에서도 기존 OAuth Client ID, 이메일, Worker 리전, OpenAI API 주소·모델 또는 Secret 이름을 다시 설정할 필요가 없습니다. GitHub에서 최신 소스를 받고 Google Cloud 프로젝트만 지정하세요.
+**기존 배포 업데이트(전환 검증 완료 후):** 새 Cloud Shell이나 로컬 체크아웃에서도 기존 OAuth Client ID, 이메일, Worker 리전, OpenAI API 주소·모델 또는 Secret 이름을 다시 설정할 필요가 없습니다. GitHub에서 최신 소스를 받고 Google Cloud 프로젝트만 지정하세요.
 
 ```bash
 cd ~/ScribeFlow

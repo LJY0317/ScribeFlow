@@ -8,9 +8,11 @@ import re
 import sys
 import tempfile
 from pathlib import Path
-from urllib.error import HTTPError
 
 from .cloud_run import normalize_language, normalize_output_format, normalize_transcription_context
+from .cloud_publication import PENDING_RESULTS, CloudPublicationStore, publish_with_checkpoint
+from .cloud_transfer import CloudWorkspaceTransfer, remote_transfer_enabled
+from .drive_mcp import DriveApprovalRequired, DriveDownloadTooLarge, DriveMCPError
 from .drive_transcription import DriveTranscriptionError, transcribe_drive
 from .linked_drive import DriveCredential
 from .pipeline import NoSpeechDetectedError
@@ -42,11 +44,15 @@ def run_job() -> dict:
         previous_cache = os.environ.get("SCRIBEFLOW_CACHE_DIR")
         os.environ["SCRIBEFLOW_CACHE_DIR"] = str(private / "cache")
         try:
+            publication = {"publish_callback": _checkpoint_publication,
+                           "before_inference": _mark_inference} if _execution_resource() else {}
+            if remote_transfer_enabled():
+                publication["binary_transfer"] = CloudWorkspaceTransfer(credential, file_id, private)
             return transcribe_drive(
                 credential, file_id, private,
                 keywords=keywords, prompt=prompt, language=language,
                 replace_existing=replace_existing, transcript_file_id=transcript_file_id,
-                output_format=output_format,
+                output_format=output_format, **publication,
             )
         finally:
             if previous_cache is None:
@@ -67,21 +73,50 @@ def _result_summary(result: dict) -> dict:
     return summary
 
 
-def _publish_result(summary: dict) -> None:
+def _execution_resource() -> str | None:
     project = os.environ.get("GOOGLE_CLOUD_PROJECT")
     region = os.environ.get("SCRIBEFLOW_REGION")
     job = os.environ.get("CLOUD_RUN_JOB")
     execution = os.environ.get("CLOUD_RUN_EXECUTION")
     if not all((project, region, job, execution)):
-        return  # Local/manual invocation has no Cloud Run execution resource.
+        return None  # Local/manual invocation has no Cloud Run execution resource.
+    return f"projects/{project}/locations/{region}/jobs/{job}/executions/{execution}"
+
+
+def _with_publication_store(action):
     from google.auth import default
     from google.auth.transport.requests import AuthorizedSession
     from .cloud_dedup import FirestoreJobClaims
 
     credentials, _ = default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
-    resource = f"projects/{project}/locations/{region}/jobs/{job}/executions/{execution}"
     with AuthorizedSession(credentials) as session:
-        FirestoreJobClaims(project, session).write_result(
+        store = CloudPublicationStore(FirestoreJobClaims(os.environ["GOOGLE_CLOUD_PROJECT"], session))
+        return action(store, _execution_resource(), os.environ["SCRIBEFLOW_REQUEST_OWNER"])
+
+
+def _mark_inference(output_format: str) -> None:
+    _with_publication_store(lambda store, execution, owner: store.begin(execution, owner, output_format))
+
+
+def _checkpoint_publication(drive, draft) -> dict:
+    try:
+        return _with_publication_store(lambda store, execution, owner: publish_with_checkpoint(store, execution, owner, drive, draft))
+    except Exception:
+        return {"ok": False, "status": "publication_uncertain", "output_format": draft.output_format,
+                "error_code": "publication_checkpoint_failed", "publication_recovery_only": True}
+
+
+def _publish_result(summary: dict) -> None:
+    resource = _execution_resource()
+    if resource is None:
+        return
+    from google.auth import default
+    from google.auth.transport.requests import AuthorizedSession
+    from .cloud_dedup import FirestoreJobClaims
+
+    credentials, _ = default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    with AuthorizedSession(credentials) as session:
+        FirestoreJobClaims(os.environ["GOOGLE_CLOUD_PROJECT"], session).write_result(
             resource, os.environ.get("SCRIBEFLOW_REQUEST_OWNER", ""), summary,
         )
 
@@ -97,8 +132,12 @@ def main() -> int:
             code = "no_speech"
         elif isinstance(exc, PermissionError):
             code = "permission_denied"
-        elif isinstance(exc, HTTPError):
-            code = f"drive_http_{exc.code}"
+        elif isinstance(exc, DriveApprovalRequired):
+            code = "google_approval_required"
+        elif isinstance(exc, DriveDownloadTooLarge):
+            code = "google_mcp_size_limit"
+        elif isinstance(exc, DriveMCPError):
+            code = "google_mcp_error"
         else:
             code = type(exc).__name__
         result = {"ok": False, "status": "failed", "error_code": code}
@@ -110,7 +149,9 @@ def main() -> int:
         print(json.dumps({"result_record_error": type(exc).__name__}), file=sys.stderr)
     print(json.dumps({"ok": bool(result.get("ok")), "status": summary["result"],
                       "error_code": summary.get("error_code")}, ensure_ascii=False))
-    return 0 if result.get("ok") else 1
+    # A staged draft has completed the inference stage, not publication. Keep
+    # the Cloud Run execution resource available for authenticated recovery.
+    return 0 if result.get("ok") or summary["result"] in PENDING_RESULTS else 1
 
 
 if __name__ == "__main__":

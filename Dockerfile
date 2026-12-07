@@ -1,4 +1,5 @@
-# Cloud Run Job: direct Google Drive API access and FFmpeg audio processing.
+# Cloud Run: official Google Workspace interfaces and FFmpeg audio processing.
+# Do not redistribute Google's CLI binary in the public image.
 FROM ghcr.io/astral-sh/uv:0.13.9 AS uv
 
 FROM python:3.11-slim

@@ -1,7 +1,7 @@
 """Publish one transcript beside its audio, keeping work out of user folders.
 
 Local files use the filesystem; Drive transcriptions delegate to the same
-ID-based Drive API workflow as the Cloud Run worker.
+ID-based official Google Drive MCP workflow as the Cloud Run worker.
 """
 
 from __future__ import annotations
@@ -12,7 +12,6 @@ import os
 import posixpath
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -23,7 +22,7 @@ from urllib.parse import parse_qs, urlparse
 
 from .cache import clean_cache, download_workspace, job_lock, retain_failed_cache
 from .cloud_run import normalize_language, normalize_output_format, normalize_transcription_context
-from .drive_lookup import candidate_from_id, existing_access_token
+from .drive_lookup import local_drive, scan_drive
 from .engine import (
     SUPPORTED_AUDIO_SUFFIXES,
     clock,
@@ -33,7 +32,7 @@ from .engine import (
 )
 from .formatting import format_paragraphs
 from .provenance import (
-    TranscriptMetadata, can_upgrade_transcript, model_upgrade_recommended,
+    TranscriptMetadata, can_upgrade_transcript,
     source_fingerprint, stamp_transcript, transcript_model,
 )
 
@@ -48,25 +47,6 @@ class Paths:
 class Replacement:
     source_sha256: str
     transcript_sha256: str
-
-
-def is_remote(value: str) -> bool:
-    """Rclone remote syntax: gdrive:folder/audio.m4a, not macOS/Windows paths."""
-    if re.match(r"^[A-Za-z]:[/\\]", value):
-        return False
-    return bool(re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]*:[^/\\]", value))
-
-
-def _remote_parts(value: str) -> tuple[str, str]:
-    if not is_remote(value):
-        raise ValueError("Google Drive 경로는 'gdrive:폴더/녹음.m4a' 형식이어야 합니다.")
-    remote, relative = value.split(":", 1)
-    if remote != "gdrive":
-        raise ValueError("현재 Google Drive 원격 연결 'gdrive:'만 지원합니다.")
-    parts = relative.split("/")
-    if any(p in {"", ".", ".."} for p in parts):
-        raise ValueError("원격 경로에 빈 폴더명이나 '..'을 사용할 수 없습니다.")
-    return remote, relative
 
 
 def _drive_file_id(source: str) -> str | None:
@@ -95,110 +75,22 @@ def _require_supported_audio_path(path: str) -> None:
         )
 
 
-def _verified_fast_drive_path(file_id: str) -> str | None:
-    """Resolve a scoped/display path for read-only CLI discovery.
-
-    Verify the final rclone file ID; direct Drive transcription does not use
-    this lookup for ordinary file IDs.
-    """
-    if not os.environ.get("RCLONE_CONFIG"):
-        return None
-    root = os.environ.get("SCRIBEFLOW_DRIVE_ROOT_FOLDER_ID") or None
-    try:
-        # Refresh the local rclone connection if necessary.
-        run_rclone("about", "gdrive:")
-    except (OSError, RuntimeError, subprocess.CalledProcessError):
-        return None
-    candidate = candidate_from_id(file_id, root)
-    if candidate is None:
-        return None
-    _require_supported_audio_path(candidate.relative_path)
-    shared_before = os.environ.get("RCLONE_DRIVE_SHARED_WITH_ME")
-    enabled_shared = candidate.shared_with_me and shared_before is None
-    if enabled_shared:
-        os.environ["RCLONE_DRIVE_SHARED_WITH_ME"] = "true"
-    path = "gdrive:" + candidate.relative_path
-    matched = False
-    try:
-        metadata = json.loads(run_rclone("lsjson", path, "--stat").stdout)
-        matched = (
-            isinstance(metadata, dict)
-            and metadata.get("ID") == file_id
-            and not metadata.get("IsDir")
-        )
-        return path if matched else None
-    except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError, TypeError):
-        return None
-    finally:
-        if enabled_shared and not matched:
-            os.environ.pop("RCLONE_DRIVE_SHARED_WITH_ME", None)
-
-
-def resolve_source(source: str) -> str:
-    """Resolve Drive URL/ID to a scoped rclone path without downloading audio."""
-    file_id = _drive_file_id(source)
-    if file_id is None:
-        return source
-
-    # Bounded metadata queries are much cheaper than listing an entire Drive.
-    fast = _verified_fast_drive_path(file_id)
-    if fast is not None:
-        return fast
-
-    def find() -> dict | None:
-        entries = json.loads(
-            run_rclone("lsjson", "gdrive:", "-R", "--files-only").stdout
-        )
-        return next(
-            (entry for entry in entries
-             if entry.get("ID") == file_id and not entry.get("IsDir")),
-            None,
-        )
-
-    metadata = None
-    shared_before = os.environ.get("RCLONE_DRIVE_SHARED_WITH_ME")
-    # A shared-with-me folder isn't included in the normal My Drive root.
-    # Keep its view for the remaining path lookup; Drive I/O is ID-based.
-    if not os.environ.get("SCRIBEFLOW_DRIVE_ROOT_FOLDER_ID") and shared_before is None:
-        os.environ["RCLONE_DRIVE_SHARED_WITH_ME"] = "true"
-        try:
-            metadata = find()
-        finally:
-            if metadata is None:
-                os.environ.pop("RCLONE_DRIVE_SHARED_WITH_ME", None)
-    if metadata is None:
-        metadata = find()
-    if metadata is None:
-        raise FileNotFoundError(
-            "Google Drive 파일 ID를 현재 rclone 연결에서 찾지 못했습니다. "
-            "설정된 Drive 계정과 공유 권한을 확인하세요."
-        )
-    _require_supported_audio_path(metadata["Path"])
-    return "gdrive:" + metadata["Path"]
-
-
 def paths_for(source: str, output: str | None = None, *, output_format: str = "txt") -> Paths:
     output_format = normalize_output_format(output_format)
-    source = resolve_source(source)
+    file_id = _drive_file_id(source)
+    if file_id:
+        record = local_drive().metadata(file_id)
+        title = record["title"]
+        _require_supported_audio_path(title)
+        destination = output or title[:-len(Path(title).suffix)] + "." + output_format
+        if Path(destination).name != destination or not destination.lower().endswith("." + output_format):
+            raise ValueError("Specify a filename in the selected output format.")
+        return Paths(f"https://drive.google.com/file/d/{file_id}/view", destination, True)
+    if source.startswith("gdrive:"):
+        raise ValueError("Use the Google Drive file ID or URL instead of an rclone path.")
     _require_supported_audio_path(source)
-    if is_remote(source):
-        remote, relative = _remote_parts(source)
-        if output is None:
-            folder, name = posixpath.split(relative)
-            destination = remote + ":" + posixpath.join(folder, posixpath.splitext(name)[0] + "." + output_format)
-        else:
-            _, target_rel = _remote_parts(output)
-            if posixpath.dirname(relative) != posixpath.dirname(target_rel):
-                raise ValueError("전사문은 원본과 같은 Google Drive 폴더에 저장해야 합니다.")
-            destination = output
-        if not destination.lower().endswith("." + output_format):
-            raise ValueError(f"결과 파일은 .{output_format} 확장자여야 합니다.")
-        if source == destination:
-            raise ValueError("입력 파일과 출력 파일을 동일하게 지정할 수 없습니다.")
-        return Paths(source, destination, True)
-
     source_path = Path(source).expanduser().resolve()
-    if output is not None and is_remote(output):
+    if output is not None and (_drive_file_id(output) or output.startswith("gdrive:")):
         raise ValueError("로컬 입력과 원격 출력을 섞지 마세요.")
     destination_path = (
         Path(output).expanduser().resolve() if output else source_path.with_suffix("." + output_format)
@@ -230,194 +122,26 @@ def cache_root() -> Path:
     return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "scribeflow"
 
 
-def run_rclone(*args: str) -> subprocess.CompletedProcess:
-    # Optional Drive root scopes all rclone operations to a selected subtree.
-    root_folder_id = os.environ.get("SCRIBEFLOW_DRIVE_ROOT_FOLDER_ID")
-    if not shutil.which("rclone"):
-        raise RuntimeError(
-            "Google Drive 파일 처리를 위해 rclone이 필요합니다. "
-            "rclone config에서 Google Drive 연결을 설정하세요."
-        )
-    tail_options = {"encoding": "utf-8", "errors": "replace"} if "--tail" in args else {}
-    return subprocess.run(
-        ["rclone", *args] + (
-            ["--drive-root-folder-id", root_folder_id] if root_folder_id else []
-        ),
-        check=True, capture_output=True, text=True, **tail_options,
-    )
-
-
-class _LocalDriveCredential:
-    """Use rclone's existing OAuth connection, without using rclone for file I/O."""
-
-    def __init__(self):
-        self.config_path = os.environ.get("RCLONE_CONFIG")
-        if not self.config_path:
-            line = run_rclone("config", "paths").stdout.splitlines()[0]
-            _, _, self.config_path = line.partition(": ")
-
-    @property
-    def access_token(self) -> str:
-        token = existing_access_token(self.config_path)
-        if not token:
-            # rclone owns the refresh token and refresh lifecycle.
-            run_rclone("about", "gdrive:")
-            token = existing_access_token(self.config_path)
-        if not token:
-            raise PermissionError("Google Drive 전사에는 rclone의 활성 Google OAuth 연결이 필요합니다.")
-        return token
-
-
 def _transcribe_drive_cli(
-    source: str, output: str | None, *, requested_id: str | None,
+    source: str, output: str | None, *, requested_id: str,
     cache: Path, output_format: str, replace_existing: bool,
     transcript_file_id: str | None, **hints,
 ) -> dict:
-    # Import here: the Drive workflow delegates its audio processing back to
-    # the local-only branch of transcribe().
     from .drive_transcription import DriveTranscriptionError, transcribe_drive
 
-    path = None
-    output_name = None
-    file_id = requested_id
-    if not file_id or output or os.environ.get("SCRIBEFLOW_DRIVE_ROOT_FOLDER_ID"):
-        paths = paths_for(source, output, output_format=output_format)
-        path = paths.source
-        record = json.loads(run_rclone("lsjson", path, "--stat").stdout)
-        resolved_id = record.get("ID")
-        if record.get("IsDir") or not resolved_id or (file_id and resolved_id != file_id):
-            raise ValueError("선택한 Drive 원본 파일을 고유하게 식별할 수 없습니다.")
-        file_id = resolved_id
-        if output:
-            output_name = posixpath.basename(paths.transcript)
-    # The direct Drive ID is preferred for URLs/IDs. No rclone path fallback
-    # for audio downloads, transcript selection, or publication.
-    if not re.fullmatch(r"[A-Za-z0-9_-]{10,}", file_id or ""):
-        raise ValueError("A valid Google Drive file ID is required")
-    credential = _LocalDriveCredential()
-    lock_key = hashlib.sha256(("drive:" + file_id).encode()).hexdigest()
+    drive = local_drive()
+    lock_key = hashlib.sha256(("drive:" + requested_id).encode()).hexdigest()
     with download_workspace(cache, lock_key) as directory:
         try:
             result = transcribe_drive(
-                credential, file_id, Path(directory), output_format=output_format,
+                drive.credential, requested_id, Path(directory), output_format=output_format,
                 replace_existing=replace_existing, transcript_file_id=transcript_file_id or "",
-                output_name=output_name, **hints,
+                output_name=output, elicitation_handler=drive.elicitation_handler,
+                binary_transfer=drive.binary_transfer, **hints,
             )
         except DriveTranscriptionError as exc:
-            return {"ok": False, "status": exc.code, "source": path or source, "transcript": None}
-    destination = None
-    if (path and result.get("transcript_name") and result.get("transcript_parent_id")
-            and result.get("transcript_parent_id") == result.get("source_parent_id")):
-        remote, relative = _remote_parts(path)
-        destination = remote + ":" + posixpath.join(posixpath.dirname(relative), result["transcript_name"])
-    result.pop("transcript_name", None)
-    result.pop("transcript_parent_id", None)
-    result.pop("source_parent_id", None)
-    return {**result, "source": path or source, "transcript": destination}
-
-
-# Use the same supported extensions in Drive discovery and the transcription engine.
-
-
-def scan_drive(
-    folder: str, recursive: bool = False, limit: int = 50, *, include_models: bool = False,
-) -> dict:
-    """Separate verified transcripts, unverified pairs, and missing ones."""
-    folder = folder.rstrip("/") or folder
-    if folder != "gdrive:":
-        _remote_parts(folder)
-    options = ["-R"] if recursive else ["--max-depth", "1"]
-    entries = json.loads(
-        run_rclone("lsjson", folder, *options, "--files-only", "--hash").stdout
-    )
-    transcripts = {}
-    for entry in entries:
-        path = entry.get("Path", "")
-        if not entry.get("IsDir") and path.lower().endswith((".txt", ".md")):
-            transcripts.setdefault(path, []).append(entry)
-    sources = sorted(
-        (e for e in entries if not e.get("IsDir") and
-         posixpath.splitext(e.get("Path", ""))[1].lower()
-         in SUPPORTED_AUDIO_SUFFIXES),
-        key=lambda e: e.get("Path", ""),
-    )
-    pending = []
-    unverified = []
-    recorded = []
-    model_counts = {}
-    current_model = configured_model() if include_models else None
-    already = 0
-    unverified_total = 0
-    missing_total = 0
-    for item in sources:
-        relative = item["Path"]
-        stem = posixpath.splitext(relative)[0]
-        prefix = folder.rstrip(":")
-        remote_path = prefix + ":" + relative if folder == "gdrive:" else folder + "/" + relative
-        states = []
-        for extension in ("txt", "md"):
-            matches = transcripts.get(stem + "." + extension, [])
-            if not matches:
-                continue
-            source_sha = item.get("Hashes", {}).get("sha256")
-            transcript_path = None
-            contents = ""
-            if len(matches) == 1:
-                base = "gdrive:" if folder == "gdrive:" else folder + "/"
-                transcript_path = base + matches[0]["Path"]
-                if source_sha or include_models:
-                    contents = run_rclone("cat", transcript_path, "--tail", "4096").stdout
-            saved_sha = source_fingerprint(contents)
-            state = (
-                "skipped_existing" if saved_sha and saved_sha == source_sha
-                else "source_mismatch" if saved_sha and source_sha
-                else "unverified_existing"
-            )
-            states.append(state)
-            if include_models:
-                details = transcript_model(contents)
-                model_key = details["model_id"] if details else None
-                model_counts[model_key] = model_counts.get(model_key, 0) + 1
-                if len(recorded) < limit:
-                    recorded.append({
-                        "source": remote_path, "drive_file_id": item.get("ID"),
-                        "transcript": transcript_path,
-                        "transcript_drive_file_id": matches[0].get("ID") if len(matches) == 1 else None,
-                        "output_format": extension, "status": state, "model": details,
-                        "upgrade_candidate": (state == "skipped_existing"
-                                              and model_upgrade_recommended(details, current_model)),
-                    })
-        if states:
-            if "skipped_existing" in states:
-                already += 1
-            else:
-                unverified_total += 1
-                if len(unverified) < limit:
-                    unverified.append({"source": remote_path, "status": "source_mismatch" if "source_mismatch" in states else "unverified_existing"})
-            continue
-        missing_total += 1
-        if len(pending) < limit:
-            pending.append({
-                "source": remote_path,
-                "name": posixpath.basename(relative),
-                "size_bytes": item.get("Size"),
-                "drive_file_id": item.get("ID"),
-            })
-    result = {
-        "folder": folder,
-        "total_audio": len(sources),
-        "already_transcribed": already,
-        "unverified_count": unverified_total,
-        "unverified": unverified,
-        "untranscribed_count": missing_total,
-        "untranscribed": pending,
-    }
-    if include_models:
-        result["transcribed"] = recorded
-        result["model_counts"] = [
-            {"model_id": model_id, "count": count} for model_id, count in model_counts.items()
-        ]
-    return result
+            return {"ok": False, "status": exc.code, "source": source, "transcript": None}
+    return {**result, "source": source, "transcript": result.get("transcript_name")}
 
 
 def ensure_free_destination(paths: Paths) -> None:
@@ -504,7 +228,9 @@ def transcribe(
     language = normalize_language(language)
     requested_id = _drive_file_id(source)
     output_format = normalize_output_format(output_format)
-    remote = bool(requested_id or is_remote(source))
+    if source.startswith("gdrive:"):
+        raise ValueError("Use the Google Drive file ID or URL instead of an rclone path.")
+    remote = bool(requested_id)
     if transcript_file_id and (
         not replace_existing or not remote
         or not re.fullmatch(r"[A-Za-z0-9_-]{10,}", transcript_file_id)

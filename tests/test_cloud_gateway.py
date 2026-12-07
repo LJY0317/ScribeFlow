@@ -48,6 +48,32 @@ class CloudGatewayTests(unittest.TestCase):
             self.assertNotIn("delete_at", adapter.dump_dict(ManagedEntry(value={"active": True})))
             store.assert_called_once()
 
+    def test_google_form_is_forwarded_to_real_host_elicitation_and_fails_closed(self):
+        from unittest.mock import AsyncMock
+        from scribeflow.cloud_gateway import _host_approval_handler
+
+        schema = {"requestedSchema": {"properties": {"approval_choice": {
+            "enum": ["ALLOW_ONCE", "DENY_ONCE"], "enumNames": ["Allow once", "Do not allow"],
+            "title": "Google permission",
+        }}}}
+        params = SimpleNamespace(model_dump=lambda **kwargs: schema)
+
+        async def check():
+            ctx = SimpleNamespace(elicit=AsyncMock(return_value=SimpleNamespace(action="accept", data="ALLOW_ONCE")))
+            handler = _host_approval_handler(ctx, asyncio.get_running_loop())
+            async def call():
+                return await handler("Google action preview", None, params, None)
+            result = await asyncio.to_thread(lambda: asyncio.run(call()))
+            self.assertEqual(result.content, {"approval_choice": "ALLOW_ONCE"})
+            ctx.elicit.assert_awaited_once_with("Google action preview", {
+                "ALLOW_ONCE": {"title": "Allow once"}, "DENY_ONCE": {"title": "Do not allow"},
+            }, response_title="Google permission")
+            ctx.elicit.side_effect = RuntimeError("host does not support elicitation")
+            denied = await asyncio.to_thread(lambda: asyncio.run(call()))
+            self.assertEqual(denied.action, "decline")
+
+        asyncio.run(check())
+
     def test_google_config_required(self):
         for key in ("SCRIBEFLOW_MCP_URL", "SCRIBEFLOW_GOOGLE_EMAIL",
                     "SCRIBEFLOW_GOOGLE_CLIENT_ID", "SCRIBEFLOW_GOOGLE_CLIENT_SECRET",
@@ -64,10 +90,12 @@ class CloudGatewayTests(unittest.TestCase):
         tools = {tool.name: tool for tool in asyncio.run(server.list_tools())}
         self.assertEqual(set(tools), {"get_profile", "get_google_profile_photo", "search_drive_files",
                                     "list_google_shared_drives", "check_drive_file", "transcribe_audio",
-                                    "retranscribe_audio", "get_transcription_status"})
+                                    "retranscribe_audio", "get_transcription_status", "publish_transcription"})
         self.assertEqual(tools["get_profile"].meta["openai/profile"], True)
         self.assertTrue(tools["transcribe_audio"].annotations.destructive_hint)
         self.assertTrue(tools["retranscribe_audio"].annotations.destructive_hint)
+        self.assertTrue(tools["publish_transcription"].annotations.destructive_hint)
+        self.assertEqual(set(tools["publish_transcription"].parameters["properties"]), {"operation"})
         self.assertIn("transcript_file_id", tools["retranscribe_audio"].parameters["properties"])
 
     def test_transcribe_tool_exposes_optional_context_fields(self):

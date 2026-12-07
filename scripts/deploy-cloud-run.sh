@@ -50,7 +50,7 @@ PROJECT_NUMBER="$(gcloud projects describe "$GCP_PROJECT" --format='value(projec
 URL="https://${SERVICE}-${PROJECT_NUMBER}.${REGION}.run.app"
 
 gcloud services enable secretmanager.googleapis.com \
-  firestore.googleapis.com drive.googleapis.com --project "$GCP_PROJECT"
+  firestore.googleapis.com drive.googleapis.com drivemcp.googleapis.com --project "$GCP_PROJECT"
 
 for name in "$OPENAI_SECRET" "$GOOGLE_SECRET"; do
   gcloud secrets versions describe latest --secret="$name" --project="$GCP_PROJECT" >/dev/null
