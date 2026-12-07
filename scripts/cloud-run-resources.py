@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -52,7 +53,7 @@ def gateway_route(service):
     return worker_region or "", job or "", container["image"]
 
 
-def target():
+def selected_target():
     selected = os.environ.get("SCRIBEFLOW_REGION")
     services = gateways(*([f"--region={selected}"] if selected else []))
     if len(services) != 1:
@@ -69,7 +70,44 @@ def target():
             f"SCRIBEFLOW_WORKER_REGION differs from the existing Gateway target "
             f"({worker_region}). Change Job routing explicitly before updating."
         )
+    return service, worker_region, job, image
+
+
+def target():
+    service, worker_region, job, image = selected_target()
     print(region(service), worker_region, job, image)
+
+
+def rollout_plan(expected=None):
+    """Inspect the current rollback anchors without modifying the deployment."""
+    service, worker_region, job, image = selected_target()
+    gateway_region = region(service)
+    if expected is not None and tuple(expected) != (gateway_region, worker_region, job, image):
+        sys.exit("Deployment target changed during preflight; no update allowed.")
+    status = service.get("status", {})
+    current = status.get("latestReadyRevisionName")
+    traffic = status.get("traffic", [])
+    if (not current or len(traffic) != 1 or traffic[0].get("revisionName") != current
+            or traffic[0].get("percent") != 100 or traffic[0].get("tag")):
+        sys.exit("Expected one ready Gateway revision with all traffic and no tagged routes; no update allowed.")
+    worker = query("run", "jobs", "describe", job, f"--region={worker_region}")
+    containers = worker["spec"]["template"]["spec"]["template"]["spec"]["containers"]
+    if len(containers) != 1 or containers[0].get("image") != image:
+        sys.exit("Gateway/Worker image mismatch or unexpected containers; no update allowed.")
+    if not any(c.get("type") == "Ready" and c.get("status") == "True"
+               for c in worker.get("status", {}).get("conditions", [])):
+        sys.exit("Worker is not confirmed ready; no update allowed.")
+    revision = query("run", "revisions", "describe", current, f"--region={gateway_region}")
+    digest = revision.get("status", {}).get("imageDigest", "")
+    if (revision.get("metadata", {}).get("name") != current
+            or not re.fullmatch(r"[^\s]+@sha256:[a-f0-9]{64}", digest)):
+        sys.exit("Cannot verify the serving Gateway image digest; no update allowed.")
+    require_idle_worker(worker_region, job)
+    print(f"Rollback Gateway revision: {current}")
+    print(f"Serving Gateway image digest: {digest}")
+    print(f"Current Worker image reference: {image}")
+    print("Worker ready; no active or unconfirmed executions.")
+    print("Read-only preflight only. Registry availability and actual rollback remain to be verified.")
 
 
 def inventory():
@@ -145,6 +183,15 @@ def retention():
     print("Native Firestore TTL configured; activation/deletion is asynchronous.")
 
 
+def require_idle_worker(location, job):
+    """Never remove shared application state while a worker can still use it."""
+    executions = query("run", "jobs", "executions", "list", f"--job={job}", f"--region={location}")
+    if not isinstance(executions, list) or any(not isinstance(e, dict) or
+            not isinstance(e.get("status"), dict) or
+            not e["status"].get("completionTime") for e in executions):
+        sys.exit(f"Worker {job} ({location}) has active or unconfirmed executions; shared data retained.")
+
+
 def prune(apply=False):
     """Remove only unreferenced revisions and expired completed executions."""
     services = gateways()
@@ -194,11 +241,17 @@ if __name__ == "__main__":
         release_gate()
     elif sys.argv[1:] == ["target"]:
         target()
+    elif sys.argv[1:] == ["rollout-plan"]:
+        rollout_plan()
+    elif len(sys.argv) == 6 and sys.argv[1] == "rollout-check":
+        rollout_plan(sys.argv[2:])
     elif sys.argv[1:] == ["inventory"]:
         inventory()
     elif sys.argv[1:] == ["retention"]:
         retention()
+    elif len(sys.argv) == 4 and sys.argv[1] == "require-idle-worker":
+        require_idle_worker(sys.argv[2], sys.argv[3])
     elif sys.argv[1:] in (["prune"], ["prune", "--apply"]):
         prune("--apply" in sys.argv)
     else:
-        sys.exit("Usage: cloud-run-resources.py release-gate|target|inventory|retention|prune [--apply]")
+        sys.exit("Usage: cloud-run-resources.py release-gate|target|rollout-plan|rollout-check GATEWAY_REGION WORKER_REGION JOB IMAGE|inventory|retention|require-idle-worker REGION JOB|prune [--apply]")

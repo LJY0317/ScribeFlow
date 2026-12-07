@@ -26,6 +26,7 @@ class CloudDeploymentTests(unittest.TestCase):
         self.calls = self.root / "calls"
         self.service = {
             "metadata": {"name": "scribeflow-mcp", "labels": {"cloud.googleapis.com/location": "asia-northeast3"}},
+            "status": {"latestReadyRevisionName": "current", "traffic": [{"revisionName": "current", "percent": 100}]},
             "spec": {"template": {"spec": {"containers": [{
                 "image": "old-gateway",
                 "env": [
@@ -66,6 +67,15 @@ case "$1 $2 $3" in
                 cat "$FAKE_JOBS" ;;
             *) printf '%s' "${FAKE_EXISTING_JOB:-}" ;;
         esac ;;
+    "run jobs executions")
+        if [ "${FAKE_EXECUTION_QUERY_FAILURE:-}" = 1 ]; then exit 8; fi
+        if [ "${FAKE_ACTIVE_EXECUTION:-}" = 1 ]; then
+            echo '[{"status":{}}]'
+        elif [ "${FAKE_RACING_EXECUTION:-}" = 1 ] && grep -q '^run services delete ' "$FAKE_CLOUD_LOG"; then
+            echo '[{"status":{}}]'
+        else
+            echo '[{"status":{"completionTime":"2026-01-01T00:00:00Z"}}]'
+        fi ;;
     "services list --enabled")
         if [ "${FAKE_REGISTRY_ENABLED:-}" = 1 ]; then
             echo '[{"config":{"name":"artifactregistry.googleapis.com"}}]'
@@ -78,7 +88,15 @@ case "$1 $2 $3" in
     "run services delete"|"run jobs delete")
         if [ "${FAKE_DELETE_FAILURE:-}" = 1 ] && [ "$2" = jobs ]; then exit 7; fi ;;
     "artifacts repositories delete"|"projects remove-iam-policy-binding "*|"secrets remove-iam-policy-binding "*|    "iam service-accounts describe"|"iam service-accounts delete"|    "secrets describe "*|"secrets delete "*|"firestore databases describe"|"firestore databases delete") : ;;
-    "run jobs describe") echo old-worker ;;
+    "run jobs describe")
+        case "$*" in
+            *--format=json*)
+                if [ "${FAKE_WORKER_MISMATCH:-}" = 1 ]; then image=old-worker; else image=old-gateway; fi
+                printf '{"spec":{"template":{"spec":{"template":{"spec":{"containers":[{"image":"%s"}]}}}}},"status":{"conditions":[{"type":"Ready","status":"True"}]}}\n' "$image" ;;
+            *) echo old-worker ;;
+        esac ;;
+    "run revisions describe")
+        echo '{"metadata":{"name":"current"},"status":{"imageDigest":"ghcr.io/example/scribeflow@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}' ;;
     "run jobs update"|"run services update"|"services enable "*) : ;;
     *) echo "Unexpected command: $*" >&2; exit 9 ;;
 esac
@@ -141,12 +159,29 @@ esac
     def test_default_updates_only_images_at_existing_regions(self):
         result, calls = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls[1:], [
+        self.assertEqual([c for c in calls if " update " in c], [
             f"run jobs update scribeflow-transcribe --image {IMAGE} --project=example-project --region=us-central1",
             f"run services update scribeflow-mcp --image {IMAGE} --project=example-project --region=asia-northeast3",
         ])
         self.assertNotIn("private@example.org", result.stdout)
         self.assertNotIn("private-secret", result.stdout)
+
+    def test_update_requires_idle_consistent_current_deployment(self):
+        for problem in ("FAKE_ACTIVE_EXECUTION", "FAKE_EXECUTION_QUERY_FAILURE", "FAKE_WORKER_MISMATCH"):
+            with self.subTest(problem=problem):
+                result, calls = self.run_script(**{problem: "1"})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(any(" update " in c for c in calls))
+
+    def test_update_rejects_split_or_tagged_traffic(self):
+        for traffic in ([{"revisionName": "current", "percent": 90}, {"revisionName": "old", "percent": 10}],
+                        [{"revisionName": "current", "percent": 100, "tag": "preview"}]):
+            with self.subTest(traffic=traffic):
+                self.service["status"]["traffic"] = traffic
+                self.fixture.write_text(json.dumps([self.service]))
+                result, calls = self.run_script()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(any(" update " in c for c in calls))
 
     def test_dry_run_is_read_only_without_oauth_configuration(self):
         result, calls = self.run_script("preflight-cloud-run.sh")
@@ -265,6 +300,21 @@ esac
                 self.assertFalse(any(c.startswith(("secrets ", "iam ", "firestore ", "projects remove-")) for c in calls))
                 if failure == "FAKE_INVENTORY_FAILURE":
                     self.assertTrue(all(" list " in c for c in calls))
+
+
+    def test_uninstall_rejects_active_or_unconfirmed_worker_before_mutation(self):
+        for problem in ("FAKE_ACTIVE_EXECUTION", "FAKE_EXECUTION_QUERY_FAILURE"):
+            with self.subTest(problem=problem):
+                result, calls = self.run_script("uninstall-cloud-run.sh", "--apply", **{problem: "1"})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(any(" delete " in c or " remove-iam-policy-binding " in c for c in calls))
+                self.assertTrue(any(c.startswith("run jobs executions list ") for c in calls))
+
+    def test_uninstall_preserves_workers_and_shared_data_if_job_started_during_shutdown(self):
+        result, calls = self.run_script("uninstall-cloud-run.sh", "--apply", FAKE_RACING_EXECUTION="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(any(c.startswith("run services delete ") for c in calls))
+        self.assertFalse(any(c.startswith(("run jobs delete ", "secrets ", "iam ", "firestore ", "projects remove-")) for c in calls))
 
 
 if __name__ == "__main__":

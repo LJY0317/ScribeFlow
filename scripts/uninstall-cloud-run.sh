@@ -33,13 +33,28 @@ if ! "$apply"; then
   exit 0
 fi
 
-# Remove services and jobs before deleting their shared database or credentials.
-# Inventory failure or a failed Cloud Run deletion must not strand a live Job.
+check_workers_idle() {
+  while IFS='|' read -r kind location name rest; do
+    case "$kind" in
+      worker|external-worker) python3 "$(dirname "$0")/cloud-run-resources.py" require-idle-worker "$location" "$name" ;;
+    esac
+  done <<< "$inventory"
+}
+
+# Verify every known worker before changing anything. After removing the
+# Gateway, check again in case it accepted a job during the first check.
+# Do not delete the shared DB or secrets on ambiguous or failed discovery.
+check_workers_idle
 while IFS='|' read -r kind location name image detail worker_region job; do
-  case "$kind" in
-    gateway) gcloud run services delete "$name" --project="$GCP_PROJECT" --region="$location" --quiet ;;
-    worker) gcloud run jobs delete "$name" --project="$GCP_PROJECT" --region="$location" --quiet ;;
-  esac
+  if [[ "$kind" == gateway ]]; then
+    gcloud run services delete "$name" --project="$GCP_PROJECT" --region="$location" --quiet
+  fi
+done <<< "$inventory"
+check_workers_idle
+while IFS='|' read -r kind location name image detail worker_region job; do
+  if [[ "$kind" == worker ]]; then
+    gcloud run jobs delete "$name" --project="$GCP_PROJECT" --region="$location" --quiet
+  fi
 done <<< "$inventory"
 for role in roles/run.viewer roles/datastore.user; do
   gcloud projects remove-iam-policy-binding "$GCP_PROJECT" \
