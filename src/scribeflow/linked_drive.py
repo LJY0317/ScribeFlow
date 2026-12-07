@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from .drive_mcp import DriveMCP, DriveMCPError, MAX_DIRECT_MCP_BYTES, quote_query
 
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
+DRIVE_READONLY_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
 JOB_TIMEOUT_SECONDS = 2700
 MIN_TOKEN_SECONDS = JOB_TIMEOUT_SECONDS + 300
 _DRIVE_ID = re.compile(r"[A-Za-z0-9_-]{10,}")
@@ -23,9 +24,13 @@ class DriveCredential:
     expires_at: int
 
     @classmethod
-    def from_connection(cls, token):
-        if DRIVE_SCOPE not in token.scopes:
+    def from_connection(cls, token, *, read_only: bool = False):
+        expected = DRIVE_READONLY_SCOPE if read_only else DRIVE_SCOPE
+        if expected not in token.scopes:
             raise PermissionError("Reconnect this Google account and allow Google Drive access")
+        if read_only and any(scope.startswith("https://www.googleapis.com/auth/drive") and scope != DRIVE_READONLY_SCOPE
+                             for scope in token.scopes):
+            raise PermissionError("The download-only verification must use a read-only Drive grant")
         return cls(token.token, int(token.expires_at or 0))
 
     def seal(self, file_id: str) -> str:

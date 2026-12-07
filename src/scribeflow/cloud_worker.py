@@ -12,10 +12,22 @@ from pathlib import Path
 from .cloud_run import normalize_language, normalize_output_format, normalize_transcription_context
 from .cloud_publication import PENDING_RESULTS, CloudPublicationStore, publish_with_checkpoint
 from .cloud_transfer import CloudWorkspaceTransfer, remote_transfer_enabled
-from .drive_mcp import DriveApprovalRequired, DriveDownloadTooLarge, DriveMCPError
+from .drive_mcp import DriveApprovalRequired, DriveDownloadTooLarge, DriveMCPError, DriveMCP
 from .drive_transcription import DriveTranscriptionError, transcribe_drive
 from .linked_drive import DriveCredential
 from .pipeline import NoSpeechDetectedError
+
+
+def _verify_download(credential, file_id: str, private: Path) -> dict:
+    import time
+
+    start = time.monotonic()
+    drive = DriveMCP(credential, binary_transfer=CloudWorkspaceTransfer(credential, file_id, private))
+    source = drive.metadata(file_id)
+    destination = private / "verified-audio"
+    digest = drive.download_to(source, destination)
+    return {"ok": True, "status": "download_verified", "size_bytes": destination.stat().st_size,
+            "sha256": digest, "seconds": round(time.monotonic() - start, 2), "source_unchanged": True}
 
 
 def run_job() -> dict:
@@ -33,7 +45,11 @@ def run_job() -> dict:
 
     if not re.fullmatch(r"[A-Za-z0-9_-]{20,}", file_id):
         raise ValueError("SCRIBEFLOW_SOURCE_FILE_ID must be a Google Drive file ID")
-    if not os.environ.get("OPENAI_API_KEY"):
+    probe_only = os.environ.get("SCRIBEFLOW_PROBE_ONLY") == "true"
+    if probe_only and (os.environ.get("CLOUD_RUN_JOB") != "scribeflow-transfer-probe"
+                       or not remote_transfer_enabled() or os.environ.get("OPENAI_API_KEY")):
+        raise ValueError("Download verification requires an isolated probe job without an OpenAI key")
+    if not probe_only and not os.environ.get("OPENAI_API_KEY"):
         raise ValueError("OPENAI_API_KEY is not configured")
     if not envelope or not os.environ.get("SCRIBEFLOW_REQUEST_OWNER"):
         raise ValueError("A connected Google account is required for a transcription job")
@@ -41,6 +57,8 @@ def run_job() -> dict:
     credential = DriveCredential.open(envelope, file_id)
     with tempfile.TemporaryDirectory(prefix="scribeflow-cloud-") as directory:
         private = Path(directory)
+        if probe_only:
+            return _verify_download(credential, file_id, private)
         previous_cache = os.environ.get("SCRIBEFLOW_CACHE_DIR")
         os.environ["SCRIBEFLOW_CACHE_DIR"] = str(private / "cache")
         try:
@@ -70,6 +88,9 @@ def _result_summary(result: dict) -> dict:
     file_id = result.get("transcript_file_id")
     if result.get("ok") and file_id and re.fullmatch(r"[A-Za-z0-9_-]{10,}", file_id):
         summary.update(transcript_file_id=file_id, transcript_url=f"https://drive.google.com/file/d/{file_id}/view")
+    if result.get("ok") and summary["result"] == "download_verified":
+        for key in ("size_bytes", "sha256", "seconds", "source_unchanged"):
+            summary[key] = result[key]
     return summary
 
 

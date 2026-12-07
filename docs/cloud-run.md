@@ -37,6 +37,8 @@ cd ~/ScribeFlow
 
 운영 전 필수 확인: 새 Remote OAuth의 회전된 비밀값과 신규 사용자 동의, staging 서비스·Job 격리 및 접근 권한, 실제 공식 CLI 다운로드의 크기·ETag·SHA-256 검증, Google 승인 전달·전사문 복구, 데이터 연결 해제 시 임시 기록 처리, 비용 및 기존 서비스 회귀 검증. 실패 시 기존 운영 버전 유지. rclone/직접 Drive REST를 자동으로 재도입하지 않습니다.
 
+실사용 전송 검증은 별도의 임시 Gateway와 `scribeflow-transfer-probe` Job에서만 수행합니다. 양쪽의 `SCRIBEFLOW_PROBE_ONLY=true` 및 `SCRIBEFLOW_REMOTE_TRANSFER=official-cli` 설정이 필요합니다. 시험 Gateway는 한 계정의 `drive.readonly` 권한만 받고 OAuth 기록은 프로세스 메모리에만 유지합니다(재시작 시 재연결 필요). 시험 Job에 OpenAI 키를 연결하면 실행을 거부하며, 전사·저장 도구를 노출하지 않습니다. 기존 Job 영수증 컬렉션의 TTL을 재사용하되 시험 예약 키는 운영과 구분합니다. 시험 종료 후 임시 클라우드 자원과 시험 영수증을 정리합니다. 검증용 CI 브랜치의 수동 실행에서만 `publish_candidate`를 선택해 테스트 통과 이미지의 SHA 태그를 게시할 수 있으며, 이는 운영 배포를 실행하지 않습니다.
+
 ## 3. OpenAI API 키 등록
 
 [OpenAI API 키](https://platform.openai.com/api-keys)를 생성하고 API 결제·사용량을 설정합니다. **ChatGPT 구독료와 API 사용료는 별개**입니다. 비밀값은 아래 프롬프트에만 입력하고 터미널 출력·코드·GitHub에 남기지 마세요.

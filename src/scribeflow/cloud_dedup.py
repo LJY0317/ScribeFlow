@@ -170,11 +170,12 @@ class DeduplicatingCloudRunJobs:
 
     def __init__(
         self, backend: CloudRunJobs, claims: FirestoreJobClaims,
-        clock: Any = time.time,
+        clock: Any = time.time, *, claim_namespace: str = "",
     ) -> None:
         self.backend = backend
         self.claims = claims
         self.clock = clock
+        self.claim_namespace = claim_namespace
 
     def status(self, operation: str, *, owner: str) -> dict:
         if not owner:
@@ -288,7 +289,8 @@ class DeduplicatingCloudRunJobs:
                 transcript_file_id, output_format,
             )
 
-        key = hashlib.sha256(file_id.encode("utf-8")).hexdigest()
+        claim_id = f"{self.claim_namespace}:{file_id}" if self.claim_namespace else file_id
+        key = hashlib.sha256(claim_id.encode("utf-8")).hexdigest()
         ownership = {"owner": owner, "output_format": output_format}
         for _ in range(4):
             now = int(self.clock())

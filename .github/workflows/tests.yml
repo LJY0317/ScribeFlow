@@ -11,6 +11,11 @@ on:
         required: false
         type: string
         default: ''
+      publish_candidate:
+        description: 'Publish this tested commit as a staging image without deploying it'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -74,7 +79,7 @@ jobs:
           docker run --rm --entrypoint sh scribeflow:ci -c \
             '! command -v rclone && ffmpeg -version | head -n 1 && python -c "import scribeflow.cloud_entry, scribeflow.cloud_gateway, scribeflow.cloud_worker; print(\"Cloud modules import OK\")"'
       - name: Publish tested image to GitHub Container Registry
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'workflow_dispatch' && inputs.deployed_sha == '' && (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/drive-mcp-ci' && inputs.publish_candidate))
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

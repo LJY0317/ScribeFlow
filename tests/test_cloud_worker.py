@@ -81,6 +81,27 @@ class CloudWorkerTests(unittest.TestCase):
             self.assertEqual(main(), 0)
         self.assertEqual(publish.call_args.args[0]["transcript_file_id"], file_id)
 
+    def test_download_only_probe_never_calls_inference(self):
+        from scribeflow.cloud_worker import _result_summary
+        env = {**self.env, "SCRIBEFLOW_PROBE_ONLY": "true", "SCRIBEFLOW_REMOTE_TRANSFER": "official-cli",
+               "CLOUD_RUN_JOB": "scribeflow-transfer-probe"}
+        env.pop("OPENAI_API_KEY")
+        expected = {"ok": True, "status": "download_verified", "size_bytes": 68470744, "sha256": "a" * 64,
+                    "seconds": 3.0, "source_unchanged": True}
+        with patch.dict(os.environ, env, clear=True), \
+             patch("scribeflow.cloud_worker.DriveCredential.open", return_value=object()), \
+             patch("scribeflow.cloud_worker._verify_download", return_value=expected) as verify, \
+             patch("scribeflow.cloud_worker.transcribe_drive") as transcribe:
+            self.assertEqual(run_job(), expected)
+            verify.assert_called_once()
+            transcribe.assert_not_called()
+            self.assertFalse(verify.call_args.args[2].exists())
+            self.assertEqual(_result_summary(expected)["size_bytes"], expected["size_bytes"])
+            os.environ["OPENAI_API_KEY"] = "synthetic"
+            with self.assertRaises(ValueError):
+                run_job()
+            verify.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

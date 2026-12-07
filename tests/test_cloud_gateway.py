@@ -122,6 +122,25 @@ class CloudGatewayTests(unittest.TestCase):
         self.assertNotIn("retry", schema.get("required", []))
         self.assertNotIn("language", schema.get("required", []))
 
+    def test_probe_gateway_has_no_transcription_or_publication_tools(self):
+        from scribeflow.linked_drive import DRIVE_READONLY_SCOPE, DRIVE_SCOPE, DriveCredential
+        settings = {"SCRIBEFLOW_PROBE_ONLY": "true", "SCRIBEFLOW_REMOTE_TRANSFER": "official-cli",
+                    "SCRIBEFLOW_JOB": "scribeflow-transfer-probe"}
+        server = self.server(**settings)
+        tools = {tool.name for tool in asyncio.run(server.list_tools())}
+        self.assertIn("verify_drive_download", tools)
+        self.assertIn("get_download_status", tools)
+        self.assertFalse(tools & {"transcribe_audio", "retranscribe_audio", "publish_transcription"})
+        token = SimpleNamespace(token="synthetic", expires_at=int(time.time()) + 3600, scopes=[DRIVE_READONLY_SCOPE])
+        self.assertEqual(DriveCredential.from_connection(token, read_only=True).access_token, "synthetic")
+        with self.assertRaises(PermissionError):
+            DriveCredential.from_connection(token)
+        token.scopes.append(DRIVE_SCOPE)
+        with self.assertRaises(PermissionError):
+            DriveCredential.from_connection(token, read_only=True)
+        with self.assertRaises(ValueError):
+            self.server(**{**settings, "SCRIBEFLOW_JOB": "scribeflow-transcribe"})
+
     def test_owner_verified_google_email_required(self):
         owner = "owner@example.com"
         claims = {"email": owner, "email_verified": True, "sub": "google-123"}
