@@ -13,7 +13,7 @@
 
 ChatGPT 원격 전사가 목표라면 **[처음부터 배포하고, 나중에 완전히 제거하는 안내](docs/cloud-run.md)**부터 시작하세요. 별도 유료 인증 업체나 항상 켜두는 PC는 필요 없습니다. 단, Google Cloud 결제 및 OpenAI API 사용료는 별도이며, 원격 서버의 최초 연결에는 Google OAuth 인증이 필요합니다.
 
-**동작 구조:** ChatGPT·Claude 등 Remote MCP 호스트 → Google OAuth가 적용된 Cloud Run MCP 서버 → 요청당 실행되는 Cloud Run Job → 공식 Google Drive MCP 및 gwscli로 원본·기존 전사문 확인 → 필요한 경우 OpenAI 음성인식 → 공식 Drive MCP로 TXT 또는 Markdown 저장·갱신. 서버는 유휴 상태에서 0개 인스턴스로 축소됩니다. 로컬 CLI의 Drive 전사도 같은 파일 ID 기반 처리 코드와 모델 갱신 정책을 사용합니다.
+**동작 구조:** ChatGPT·Claude·Gemini 등 Remote MCP 호스트 → Google OAuth가 적용된 Cloud Run MCP 서버 → 요청당 실행되는 Cloud Run Job → 공식 Google Drive MCP 및 gwscli로 원본·기존 전사문 확인 → 필요한 경우 OpenAI 음성인식 → 공식 Drive MCP로 TXT 또는 Markdown 저장·갱신. 서버는 유휴 상태에서 0개 인스턴스로 축소됩니다. 로컬 CLI의 Drive 전사도 같은 파일 ID 기반 처리 코드와 모델 갱신 정책을 사용합니다.
 
 이전 REST 기반 릴리스(0.7.1)의 실제 검증: 개인 Drive와 공유받은 Drive 폴더에서 각각 기존 TXT를 휴지통으로 옮긴 뒤, **원본 M4A만 남긴 상태로 새 TXT를 생성**했습니다(2026-11-13). 별도 설치한 컴퓨터·모바일의 ChatGPT 연결 자동 승계 여부는 환경별로 확인해야 합니다.
 

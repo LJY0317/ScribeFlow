@@ -114,7 +114,7 @@ ChatGPT의 **Plugins → 사용자 지정 MCP 서버 추가**(UI 명칭은 변�
 
 ChatGPT의 접근 허용(Allow Access)을 승인하고 **4단계의 Google 계정으로 로그인**합니다. 다른 PC·Mac에서도 **같은 ChatGPT 계정 및 워크스페이스**라면 로컬 설치는 필요 없습니다. 다만 ChatGPT 앱·플러그인 제공 상태 및 OAuth 토큰 만료에 따라 앱 선택 또는 재인증이 필요할 수 있습니다.
 
-**다른 Remote MCP 호스트:** 같은 MCP URL을 사용하고 별도 서버를 배포하지 않습니다. [Claude](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)는 Customize → Connectors → Add → Custom → Web에서 URL, OAuth, 자동 등록(DCR)을 선택합니다. [Gemini Apps](https://support.google.com/gemini/answer/17209137)는 지원 지역·언어·계정 조건을 충족할 때 Connected Apps → Custom apps에 같은 URL을 입력합니다(2026-12-08 현재 미국·영어 제한). [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/)는 `httpUrl`로 같은 주소를 등록하고 OAuth 자동 탐색을 사용합니다. 각 호스트의 최초 로그인은 별도 승인하며, 우선 get_profile과 check_drive_file로 과금 없는 연결 검증을 합니다. Claude·Gemini 실제 호스트 연결은 아직 미검증입니다.
+**다른 Remote MCP 호스트:** 같은 MCP URL을 사용하고 별도 서버를 배포하지 않습니다. [Claude](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)는 Customize → Connectors → Add → Custom → Web에서 URL, OAuth, 자동 등록(DCR)을 선택합니다. [Gemini Apps](https://support.google.com/gemini/answer/17209137)는 지원 지역·언어·계정 조건을 충족할 때 Connected Apps → Custom apps에 같은 URL을 입력합니다(2026-12-08 현재 미국·영어 제한). [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/)는 `httpUrl`로 같은 주소를 등록하고 OAuth 자동 탐색을 사용합니다. 각 호스트의 최초 로그인은 별도 승인하며, 우선 get_profile과 check_drive_file로 과금 없는 연결 검증을 합니다. 2026-12-08 운영 사용자가 Claude와 Gemini 양쪽 연결에 성공했다고 확인했습니다. 동일 서버 URL을 사용하며 별도 서버는 필요하지 않습니다. 각 호스트에서의 실제 전사 실행과 장기 인증 갱신은 아직 독립 검증하지 않았습니다.
 
 ### 추가 계정 (선택)
 
