@@ -102,10 +102,10 @@ def _oauth_store(project: str):
     from datetime import datetime
     from key_value.aio.stores.base import BasicSerializationAdapter
     from key_value.aio.stores.firestore import (
-        FirestoreStore,
         FirestoreV1CollectionSanitizationStrategy,
         FirestoreV1KeySanitizationStrategy,
     )
+    from .cloud_oauth import RevocableFirestoreStore
 
     class ExpiringSerializer(BasicSerializationAdapter):
         def prepare_dump(self, data):
@@ -114,7 +114,7 @@ def _oauth_store(project: str):
                 data["delete_at"] = datetime.fromisoformat(expiry)
             return data
 
-    store = FirestoreStore(
+    store = RevocableFirestoreStore(
         project=project, database=DATABASE, default_collection="scribeflow_oauth",
         key_sanitization_strategy=FirestoreV1KeySanitizationStrategy(),
         collection_sanitization_strategy=FirestoreV1CollectionSanitizationStrategy(),
@@ -140,7 +140,7 @@ def _isolate_oauth_store(store, client_id: str, origin: str):
 def create_server():
     from cryptography.fernet import Fernet
     from fastmcp import FastMCP
-    from fastmcp.server.auth.providers.google import GoogleProvider
+    from .cloud_oauth import LocalRevocationGoogleProvider
     from key_value.aio.wrappers.encryption import FernetEncryptionWrapper
     from mcp.types import ToolAnnotations
     from mcp.server.request_state import RequestStateSecurity
@@ -175,7 +175,9 @@ def create_server():
     # challenge could request the granted profile scope from that registration.
     required_scopes = ["openid", _GOOGLE_EMAIL, _GOOGLE_PROFILE,
                        DRIVE_SCOPE]
-    auth = GoogleProvider(
+    auth = LocalRevocationGoogleProvider(
+        grant_store=oauth_store,
+        namespace=_oauth_namespace(client_id, origin),
         client_id=client_id,
         client_secret=client_secret,
         base_url=origin,

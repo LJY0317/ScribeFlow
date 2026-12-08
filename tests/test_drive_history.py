@@ -30,12 +30,24 @@ class DriveHistoryTests(unittest.TestCase):
         self.assertEqual(row["source_sha256"], self.sha)
         self.assertIsNone(row["parent_id"])
         self.assertEqual(row["owner"], "owner@example.com")
+        self.assertIsNone(row["shared_with_me"])
+        self.assertIsNone(row["shared_with_me_time"])
         self.assertNotIn("private hint", str(result))
         self.assertNotIn("speech", str(result))
         self.assertEqual(result["next_page_token"], "next")
         self.assertFalse(result["absence_proven"])
         self.assertIn("fullText contains 'ScribeFlow'", self.drive.search_page.call_args.args[0])
         self.assertEqual(self.drive.search_page.call_args.kwargs["page_size"], 20)
+
+    def test_google_sharing_time_is_not_confused_with_outbound_sharing(self):
+        timestamp = "2026-12-08T01:00:00Z"
+        self.drive.search_page.return_value = {"files": [dict(self.record, sharedWithMeTime=timestamp),
+            dict(self.record, id="shared_drive_text", sharedDriveId="shared_drive_id")]}
+        rows = list_transcriptions(self.drive)["transcriptions"]
+        self.assertTrue(rows[0]["shared_with_me"])
+        self.assertEqual(rows[0]["shared_with_me_time"], timestamp)
+        self.assertIsNone(rows[1]["shared_with_me"])
+        self.assertEqual(rows[1]["shared_drive_id"], "shared_drive_id")
 
     def test_legacy_sha_filter_and_full_scan_do_not_require_index(self):
         self.drive.read_blob.return_value = stamp_transcript("legacy", self.sha).encode()

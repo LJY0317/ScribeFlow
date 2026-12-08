@@ -92,10 +92,18 @@ def list_transcriptions(drive, *, page_token: str = "", scope: str = "accessible
             if not ((source_file_id and recorded_id == source_file_id)
                     or (source_sha256 and sha == source_sha256)):
                 continue
+        # Google MCP reports the time a file was shared with the requester,
+        # not a general Boolean telling whether its owner shared it onward.
+        # Missing metadata is unknown; never interpret it as a private file.
+        shared_at = record.get("sharedWithMeTime")
+        shared_at = shared_at if isinstance(shared_at, str) and shared_at else None
+        shared_with_me = record.get("sharedWithMe")
+        shared_with_me = True if shared_at else shared_with_me if isinstance(shared_with_me, bool) else None
         items.append({"transcript_file_id": file_id, "name": record.get("title"),
                       "url": f"https://drive.google.com/file/d/{file_id}/view",
                       "parent_id": record.get("parentId"), "owner": record.get("owner"),
-                      "shared_with_me": record.get("sharedWithMe"),
+                      "shared_with_me": shared_with_me, "shared_with_me_time": shared_at,
+                      "shared_drive_id": record.get("sharedDriveId"),
                       "source_drive_file_id": recorded_id, "source_sha256": sha,
                       "model": transcript_model(text), "detail": transcript_detail(text)})
     return {"transcriptions": items, "scope": scope, "search_mode": "all_text" if scan_all else "indexed",

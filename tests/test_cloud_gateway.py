@@ -35,7 +35,7 @@ class CloudGatewayTests(unittest.TestCase):
         from datetime import datetime, timezone
         from scribeflow.cloud_gateway import _oauth_store
         from key_value.aio._utils.managed_entry import ManagedEntry
-        with patch("key_value.aio.stores.firestore.FirestoreStore") as store:
+        with patch("scribeflow.cloud_oauth.RevocableFirestoreStore") as store:
             adapter = _oauth_store("sample")._serialization_adapter
             instant = datetime(2026, 12, 1, tzinfo=timezone.utc)
             entry = ManagedEntry(value={"encrypted": "synthetic"}, expires_at=instant)
@@ -51,7 +51,7 @@ class CloudGatewayTests(unittest.TestCase):
     def test_oauth_and_job_claims_use_the_owned_database(self):
         from scribeflow.cloud_gateway import _oauth_store
         from scribeflow.cloud_dedup import FirestoreJobClaims, DATABASE
-        with patch("key_value.aio.stores.firestore.FirestoreStore") as store:
+        with patch("scribeflow.cloud_oauth.RevocableFirestoreStore") as store:
             _oauth_store("sample")
             self.assertEqual(store.call_args.kwargs["database"], DATABASE)
         claims = FirestoreJobClaims("sample", None)
