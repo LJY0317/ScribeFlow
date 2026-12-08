@@ -15,18 +15,20 @@ inventory="$(python3 "$(dirname "$0")/cloud-run-resources.py" inventory)"
 echo "ScribeFlow removal targets in project $GCP_PROJECT (all regions):"
 while IFS='|' read -r kind location name image detail worker_region job; do
   case "$kind" in
-    gateway|worker|registry) printf -- '- %s %s (%s)\n' "$kind" "$name" "$location" ;;
+    gateway|worker|registry|profile) printf -- '- %s %s (%s)\n' "$kind" "$name" "$location" ;;
     external-worker) printf -- '- External Worker %s (%s): preserved\n' "$name" "$location" ;;
   esac
 done <<< "$inventory"
 cat <<EOF
 Also removes app-owned resources if present:
 - Firestore database scribeflow-oauth (including OAuth login state)
+- Dedicated native profile bucket(s) listed above, including all object versions
 - Secret Manager secrets scribeflow-google-client-secret, scribeflow-oauth-seed,
-  scribeflow-drive-job-key, and legacy scribeflow-mcp-access-token
+  scribeflow-drive-job-key, scribeflow-remote-google-client-secret,
+  scribeflow-cli-desktop-config, and legacy scribeflow-mcp-access-token
 - Dedicated service accounts scribeflow-worker and scribeflow-gateway, and their app IAM bindings
 Will NOT delete: project, original recordings/transcripts, user-provided OpenAI/rclone secrets.
-Separately disconnect the ChatGPT MCP plugin and delete its Google OAuth Web client.
+Separately disconnect all MCP clients and revoke the Google account grant; remove dedicated OAuth clients.
 EOF
 if ! "$apply"; then
   echo "Dry-run only. To remove all listed ScribeFlow resources, run: bash scripts/uninstall-cloud-run.sh --apply"
@@ -56,6 +58,13 @@ while IFS='|' read -r kind location name image detail worker_region job; do
     gcloud run jobs delete "$name" --project="$GCP_PROJECT" --region="$location" --quiet
   fi
 done <<< "$inventory"
+# Only the dedicated, project-owned profile buckets in the confirmed inventory.
+# The live Worker has stopped; no other Run service/job mounts these buckets.
+while IFS='|' read -r kind location name rest; do
+  if [[ "$kind" == profile ]]; then
+    gcloud storage rm --recursive "gs://$name" --project="$GCP_PROJECT" --quiet
+  fi
+done <<< "$inventory"
 for role in roles/run.viewer roles/datastore.user; do
   gcloud projects remove-iam-policy-binding "$GCP_PROJECT" \
     --member="serviceAccount:$GATEWAY" --role="$role" --condition=None >/dev/null 2>&1 || true
@@ -83,7 +92,7 @@ for name in scribeflow-worker scribeflow-gateway; do
       --project="$GCP_PROJECT" --quiet
   fi
 done
-for name in scribeflow-google-client-secret scribeflow-oauth-seed scribeflow-mcp-access-token scribeflow-drive-job-key; do
+for name in scribeflow-google-client-secret scribeflow-remote-google-client-secret scribeflow-cli-desktop-config scribeflow-oauth-seed scribeflow-mcp-access-token scribeflow-drive-job-key; do
   if gcloud secrets describe "$name" --project="$GCP_PROJECT" >/dev/null 2>&1; then
     gcloud secrets delete "$name" --project="$GCP_PROJECT" --quiet
   fi

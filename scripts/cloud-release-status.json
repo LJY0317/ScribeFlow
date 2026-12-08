@@ -1,9 +1,21 @@
 {
   "production_ready": false,
   "blockers": [
-    "Production host OAuth persistence and status polling; staging download, transcription and TXT creation verified",
-    "Existing authorized account coverage, native profile concurrency and live approval/publication recovery",
-    "Connection revocation and user-data cleanup verification",
-    "Verified rollout and rollback procedure"
-  ]
+    "Long-term host OAuth refresh",
+    "Live new-transcript publication and approval recovery; additional-account enrollment deferred",
+    "Automatic Google grant revocation detection and individual-host data purge; explicit full-account reset available",
+    "Restore of current baseline not exercised"
+  ],
+  "primary_verification": {
+    "image": "ghcr.io/ljy0317/scribeflow@sha256:da61de7d08dc87772723b8f6fe87e4c05fa68485566f1bcb7723c01fed4458f1",
+    "ci_run": 47989339556,
+    "scope": "Existing single-account deployment; current immutable image verified in actual ChatGPT use",
+    "verified": [
+      "Live ChatGPT account connection",
+      "68 MB production download and existing TXT reuse",
+      "Production operation status and terminal result",
+      "Explicit full-account reset procedure: mock execution and live read-only preview",
+      "One current deployment and private current-configuration recovery baseline; obsolete revision and secret removed"
+    ]
+  }
 }

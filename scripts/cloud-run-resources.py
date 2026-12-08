@@ -160,6 +160,32 @@ def native_migration_plan():
     print("No service, job, IAM or credential changes made.")
 
 
+def profile_buckets(spec):
+    return {v["csi"]["volumeAttributes"]["bucketName"]
+            for v in spec.get("volumes", [])
+            if v.get("csi", {}).get("volumeAttributes", {}).get("bucketName")}
+
+
+def worker_spec(worker):
+    spec = worker["spec"]["template"]["spec"]
+    return spec.get("template", {}).get("spec", spec)
+
+
+def native_bucket(spec):
+    container = spec["containers"][0]
+    env = {item["name"]: item.get("value") for item in container.get("env", [])}
+    if env.get("SCRIBEFLOW_REMOTE_TRANSFER") != "official-cli":
+        return None
+    mounts = {m["name"] for m in container.get("volumeMounts", [])
+              if m.get("mountPath") == "/profile"}
+    buckets = {v["csi"]["volumeAttributes"]["bucketName"]
+               for v in spec.get("volumes", []) if v["name"] in mounts
+               and v.get("csi", {}).get("volumeAttributes", {}).get("bucketName")}
+    if len(buckets) != 1:
+        sys.exit("Native profile mount is ambiguous; inspect before uninstalling.")
+    return buckets.pop()
+
+
 def inventory():
     # All regions: uninstall must find leftover jobs even after a Gateway is gone.
     routes = set()
@@ -170,13 +196,15 @@ def inventory():
         rows.append(("gateway", region(service), SERVICE, image,
                      service.get("status", {}).get("latestReadyRevisionName", ""),
                      worker_region, job))
-    for worker in query("run", "jobs", "list"):
+    workers = query("run", "jobs", "list")
+    native_buckets = set()
+    owned_workers = set()
+    for worker in workers:
         name = worker["metadata"]["name"]
         location = region(worker)
         if name != JOB and (location, name) not in routes:
             continue
-        spec = worker["spec"]["template"]["spec"]
-        spec = spec.get("template", {}).get("spec", spec)
+        spec = worker_spec(worker)
         container = spec["containers"][0]
         secret = next((
             item.get("valueFrom", {}).get("secretKeyRef", {}).get("name", "")
@@ -189,6 +217,31 @@ def inventory():
         )
         rows.append(("worker" if owned else "external-worker", location,
                      name, container["image"], secret if owned else ""))
+        if owned:
+            owned_workers.add((location, name))
+            if bucket := native_bucket(spec):
+                native_buckets.add(bucket)
+    # The installation contract requires a dedicated profile bucket. An
+    # explicit bucket also permits resuming after a Worker was already removed.
+    explicit_bucket = os.environ.get("SCRIBEFLOW_PROFILE_BUCKET")
+    if explicit_bucket:
+        if native_buckets and explicit_bucket not in native_buckets:
+            sys.exit("Explicit profile bucket differs from the Worker mount.")
+        native_buckets.add(explicit_bucket)
+    if native_buckets:
+        owned_buckets = {b["name"] for b in query("storage", "buckets", "list")}
+        if not native_buckets <= owned_buckets:
+            sys.exit("Profile bucket must belong to the selected Cloud project.")
+        other_mounts = set()
+        for worker in workers:
+            if (region(worker), worker["metadata"]["name"]) not in owned_workers:
+                other_mounts.update(profile_buckets(worker_spec(worker)))
+        for service in query("run", "services", "list"):
+            if service["metadata"]["name"] != SERVICE:
+                other_mounts.update(profile_buckets(service["spec"]["template"]["spec"]))
+        if native_buckets & other_mounts:
+            sys.exit("Profile bucket is also mounted by another service or job; remove its ScribeFlow profiles separately.")
+        rows.extend(("profile", "storage", bucket) for bucket in sorted(native_buckets))
     # Standard GHCR installations need not enable Artifact Registry at all.
     # Do not trigger API activation during a read-only inventory.
     enabled = query("services", "list", "--enabled",
@@ -240,6 +293,77 @@ def require_idle_worker(location, job):
             not isinstance(e.get("status"), dict) or
             not e["status"].get("completionTime") for e in executions):
         sys.exit(f"Worker {job} ({location}) has active or unconfirmed executions; shared data retained.")
+
+
+def disconnect_all(apply=False):
+    """Explicit full-account reset for a dedicated single-owner deployment.
+
+    The operator first disconnects all hosts and revokes the Google account's
+    grant. Leave the Gateway private until a fresh native login and connection.
+    Never revoke a shared upstream Google grant for one host implicitly.
+    """
+    service, worker_region, job, image = selected_target()
+    gateway_region = region(service)
+    spec = service["spec"]["template"]["spec"]
+    env = {e["name"]: e.get("value", "") for e in spec["containers"][0].get("env", [])}
+    if not env.get("SCRIBEFLOW_GOOGLE_EMAIL") or env.get("SCRIBEFLOW_GOOGLE_ADDITIONAL_EMAILS", "").strip():
+        sys.exit("Full-account reset requires an explicitly single-owner deployment.")
+    if os.environ.get("SCRIBEFLOW_PROFILE_BUCKET"):
+        sys.exit("Disconnect uses the deployed profile mount, not an override.")
+    worker = query("run", "jobs", "describe", job, f"--region={worker_region}")
+    ws = worker_spec(worker)
+    if (ws.get("serviceAccountName") != f"scribeflow-worker@{PROJECT}.iam.gserviceaccount.com"
+            or spec.get("serviceAccountName") != f"scribeflow-gateway@{PROJECT}.iam.gserviceaccount.com"
+            or ws["containers"][0]["image"] != image):
+        sys.exit("Unexpected deployment identity or incompatible images.")
+    bucket = native_bucket(ws)
+    if bucket is not None:
+        profile_map = json.loads(env.get("SCRIBEFLOW_GWSCLI_PROFILES") or "{}")
+        if not isinstance(profile_map, dict) or len(profile_map) != 1:
+            sys.exit("Full-account reset requires one enrolled profile.")
+        if not any(b["name"] == bucket for b in query("storage", "buckets", "list")):
+            sys.exit("Profile bucket must belong to the selected project.")
+        metadata = query("storage", "buckets", "describe", "gs://" + bucket)
+        if (metadata.get("name") != bucket or not metadata.get("uniform_bucket_level_access")
+                or metadata.get("public_access_prevention") != "enforced"
+                or int(metadata.get("soft_delete_policy", {}).get("retentionDurationSeconds", -1)) != 0):
+            sys.exit("Profile bucket must be private with soft delete disabled for immediate reset.")
+        for other in query("run", "services", "list"):
+            if (region(other), other["metadata"]["name"]) != (gateway_region, SERVICE):
+                if bucket in profile_buckets(other["spec"]["template"]["spec"]):
+                    sys.exit("Profile bucket is shared by another service.")
+        for other in query("run", "jobs", "list"):
+            if (region(other), other["metadata"]["name"]) != (worker_region, job):
+                if bucket in profile_buckets(worker_spec(other)):
+                    sys.exit("Profile bucket is shared by another job.")
+    require_idle_worker(worker_region, job)
+    print("Account-wide reset only: disconnect ALL hosts and revoke the Google account grant first.")
+    print(f"Keep {SERVICE}, {job}, app configuration, dedicated DB and profile bucket.")
+    print("Remove all documents in the app-only scribeflow-oauth database, including old OAuth namespaces; remove completed execution records.")
+    if bucket:
+        print(f"Remove all object versions inside dedicated gs://{bucket}; keep the bucket.")
+    print("Keep the Gateway private until the account is enrolled again. No Drive files are modified.")
+    if not apply:
+        print("Dry-run only. Use disconnect-all --apply --google-grant-revoked after the actual user revocation.")
+        return
+    mutate("run", "services", "update", SERVICE, f"--region={gateway_region}", "--ingress=internal")
+    require_idle_worker(worker_region, job)
+    # All known clients have been disconnected and their Google grant revoked.
+    # Delete finished execution overrides containing encrypted job credentials.
+    for execution in query("run", "jobs", "executions", "list", f"--job={job}", f"--region={worker_region}"):
+        if not execution.get("status", {}).get("completionTime"):
+            sys.exit("Execution became active; Gateway remains private.")
+        mutate("run", "jobs", "executions", "delete", execution["metadata"]["name"], f"--region={worker_region}")
+    mutate("firestore", "bulk-delete", "--database=scribeflow-oauth")
+    if bucket:
+        # List metadata only, never read profile contents. Avoid rm's
+        # no-match failure on an already empty store.
+        objects = subprocess.check_output(
+            ["gcloud", "storage", "ls", "--recursive", "--all-versions", "gs://" + bucket + "/",
+             f"--project={PROJECT}"], text=True)
+        if any(line.startswith("gs://") and not line.endswith(":") for line in objects.splitlines()):
+            mutate("storage", "rm", "--all-versions", "gs://" + bucket + "/**")
+    print("Dedicated account state reset. Gateway remains private; re-enroll before reopening.")
 
 
 def prune(apply=False):
@@ -305,7 +429,11 @@ if __name__ == "__main__":
         retention()
     elif len(sys.argv) == 4 and sys.argv[1] == "require-idle-worker":
         require_idle_worker(sys.argv[2], sys.argv[3])
+    elif sys.argv[1:] == ["disconnect-all"]:
+        disconnect_all()
+    elif sys.argv[1:] == ["disconnect-all", "--apply", "--google-grant-revoked"]:
+        disconnect_all(True)
     elif sys.argv[1:] in (["prune"], ["prune", "--apply"]):
         prune("--apply" in sys.argv)
     else:
-        sys.exit("Usage: cloud-run-resources.py release-gate|target|rollout-plan|rollout-check GATEWAY_REGION WORKER_REGION JOB IMAGE|native-profile-config|native-migration-plan|inventory|retention|require-idle-worker REGION JOB|prune [--apply]")
+        sys.exit("Usage: cloud-run-resources.py release-gate|target|rollout-plan|rollout-check GATEWAY_REGION WORKER_REGION JOB IMAGE|native-profile-config|native-migration-plan|inventory|retention|require-idle-worker REGION JOB|disconnect-all [--apply --google-grant-revoked]|prune [--apply]")
