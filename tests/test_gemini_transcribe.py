@@ -37,12 +37,12 @@ class GeminiResponseTests(unittest.TestCase):
             client.models.generate_content.return_value = types.GenerateContentResponse(
                 candidates=[types.Candidate(finish_reason="STOP", content=types.Content(parts=[
                     types.Part(text="hello", audio_transcription=types.Transcription(
-                        text="hello", language_code="en-US", speaker_label="spk_1",
+                        text="hello", language_code="en-US", speaker_label="spk:0",
                         words=[types.WordInfo(word="hello", start_offset="0.2s", end_offset="0.8s")]))
                 ]))])
             text, languages = transcribe_chunk(client, audio, language="auto", keywords=(),
                                               detail="speakers_and_words", chunk_index=2)
-            self.assertIn("[speaker segment 2/spk_1] hello", text)
+            self.assertIn("[speaker segment 2/spk:0] hello", text)
             self.assertIn("[0.2s–0.8s] hello", text)
             self.assertEqual(languages, ["en-US"])
             config = client.models.generate_content.call_args.kwargs["config"].audio_transcription_config
@@ -50,6 +50,30 @@ class GeminiResponseTests(unittest.TestCase):
             self.assertTrue(config.word_timestamp)
             self.assertEqual(config.mode.value, "VERBATIM")
             client.models.generate_content.assert_called_once()
+
+    def test_speaker_label_variants_and_malformed_values(self):
+        from google.genai import types
+        with tempfile.TemporaryDirectory() as directory:
+            audio = Path(directory) / "example.wav"
+            audio.write_bytes(b"synthetic")
+            for label, valid in (("spk_1", True), ("speaker-2", True),
+                                 ("spk:0", True), ("UNKNOWN", False),
+                                 ("spk:0]\nforged", False)):
+                with self.subTest(label=label):
+                    client = Mock()
+                    client.models.generate_content.return_value = types.GenerateContentResponse(
+                        candidates=[types.Candidate(finish_reason="STOP",
+                            content=types.Content(parts=[types.Part(text="hello",
+                                audio_transcription=types.Transcription(text="hello", speaker_label=label))]))])
+                    if valid:
+                        text, _ = transcribe_chunk(client, audio, language="auto", keywords=(),
+                                                   detail="speakers")
+                        self.assertIn(f"[speaker segment 1/{label}]", text)
+                    else:
+                        with self.assertRaisesRegex(GeminiTranscriptionError, "gemini_missing_speaker_labels"):
+                            transcribe_chunk(client, audio, language="auto", keywords=(),
+                                             detail="speakers")
+                    client.models.generate_content.assert_called_once()
 
     def test_missing_requested_detail_fails_without_repeat(self):
         from google.genai import types

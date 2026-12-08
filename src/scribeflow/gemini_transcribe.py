@@ -99,7 +99,11 @@ def transcribe_chunk(client, audio: Path, *, language: str, keywords: tuple[str,
         if text and text.strip():
             if speakers:
                 label = transcription.speaker_label if transcription else None
-                known = isinstance(label, str) and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", label)) and label.upper() != "UNKNOWN"
+                # Gemini returns segment-local labels such as spk:0.
+                # Accept safe identifier separators, not formatting/control text.
+                known = (isinstance(label, str)
+                         and bool(re.fullmatch(r"[A-Za-z0-9_:-]{1,64}", label))
+                         and label.upper() != "UNKNOWN")
                 has_speaker = has_speaker or known
                 text = f"[speaker segment {chunk_index}/{label if known else 'unknown'}] {text}"
             if words:
