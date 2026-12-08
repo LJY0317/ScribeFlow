@@ -21,7 +21,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from .cache import clean_cache, download_workspace, job_lock, retain_failed_cache
-from .cloud_run import normalize_language, normalize_output_format, normalize_transcription_context
+from .cloud_run import normalize_language, normalize_output_format, normalize_transcription_context, normalize_transcription_detail, transcription_variant
 from .drive_lookup import local_drive, scan_drive
 from .engine import (
     SUPPORTED_AUDIO_SUFFIXES,
@@ -34,7 +34,7 @@ from .engine import (
 from .formatting import format_paragraphs
 from .provenance import (
     TranscriptMetadata, can_upgrade_transcript,
-    source_fingerprint, stamp_transcript, transcript_model,
+    source_fingerprint, stamp_transcript, transcript_model, transcript_detail,
 )
 
 @dataclass(frozen=True)
@@ -184,7 +184,7 @@ class NoSpeechDetectedError(ValueError):
 
 
 def assemble_transcript(
-    job_dir: Path, chunks: list[dict], *, output_format: str = "txt",
+    job_dir: Path, chunks: list[dict], *, output_format: str = "txt", detail: str = "plain",
 ) -> tuple[str, tuple[str, ...]]:
     """Join cached speech and collect the languages reported for its chunks."""
     segments = []
@@ -200,7 +200,7 @@ def assemble_transcript(
             text = result_path.with_suffix(".txt").read_text(encoding="utf-8").strip()
         if not text:
             continue
-        text = format_paragraphs(text).strip()
+        text = format_paragraphs(text).strip() if detail == "plain" else text.strip()
         start = clock(chunk["start"])
         end = clock(ceil(chunk["end"]))
         heading = "## " if output_format == "md" else ""
@@ -224,6 +224,7 @@ def transcribe(
     source_filename: str | None = None,
     retain_chunks: bool = True,
     model: str | None = None,
+    detail: str = "plain",
 ) -> dict:
     """Create exactly one adjacent TXT or Markdown file; preserve failed jobs for retry."""
     keywords, prompt = normalize_transcription_context(keywords, prompt)
@@ -239,6 +240,9 @@ def transcribe(
     ):
         raise ValueError("A Drive transcript file ID requires remote replacement mode")
     model = model or configured_model()
+    detail = normalize_transcription_detail(model, detail)
+    if model_provider(model) == "Google" and prompt:
+        raise ValueError("Gemini transcription supports keywords rather than free-form prompts")
     keep_failed = retain_failed_cache()
     cache = cache_root()
     cache.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -250,11 +254,18 @@ def transcribe(
             language=language, keywords=keywords, prompt=prompt,
             chunk_seconds=chunk_seconds, overlap_seconds=overlap_seconds,
             **({"model": model} if model != configured_model() else {}),
+            **({"detail": detail} if detail != "plain" else {}),
         )
+    default_output = output is None
+    if default_output and source_filename is None and (not replace_existing or detail != "plain"):
+        variant = transcription_variant(model, detail)
+        if variant:
+            original = Path(source).expanduser().resolve()
+            output = str(original.with_name(original.stem + variant + "." + output_format))
     paths = paths_for(source, output, output_format=output_format)
     # Default TXT and Markdown are one logical output, not two billable jobs.
     alternate = None
-    if output is None and not replace_existing:
+    if default_output and not replace_existing:
         alternate = str(Path(paths.transcript).with_suffix(".md" if output_format == "txt" else ".txt"))
     lock_target = str(Path(paths.transcript).with_suffix(""))
     output_lock_key = hashlib.sha256(("destination:\n" + lock_target).encode()).hexdigest()
@@ -265,6 +276,7 @@ def transcribe(
             keep_failed=keep_failed, model=model, replace_existing=replace_existing,
             source_filename=source_filename, retain_chunks=retain_chunks,
             alternate_transcript=alternate,
+            **({"detail": detail} if detail != "plain" else {}),
         )
 
 
@@ -273,7 +285,7 @@ def _transcribe_locked(
     prompt: str, chunk_seconds: int | None, overlap_seconds: int,
     keep_failed: bool, model: str, replace_existing: bool,
     source_filename: str | None = None, retain_chunks: bool = True,
-    alternate_transcript: str | None = None,
+    alternate_transcript: str | None = None, detail: str = "plain",
 ) -> dict:
     """Select one local output while holding the destination lock."""
     local_source = Path(paths.source).resolve(strict=True)
@@ -289,6 +301,9 @@ def _transcribe_locked(
         old = data.decode("utf-8-sig")
         previous_sha = source_fingerprint(old)
         if previous_sha == source_sha:
+            if (not replace_existing and model_provider(model) == "Google"
+                    and ((transcript_model(old) or {}).get("model_id") != model or transcript_detail(old) != detail)):
+                return {"ok": False, "status": "destination_conflict", "transcript": destination}
             matches.append((destination, old, hashlib.sha256(data).hexdigest()))
         elif destination == paths.transcript:
             conflict = "source_mismatch" if previous_sha else "unverified_existing"
@@ -316,6 +331,7 @@ def _transcribe_locked(
         "chunk_seconds": chunk_seconds,
         "overlap_seconds": overlap_seconds,
         "audio_strategy": "original-or-stream-copy-v1",
+        **({"detail": detail} if detail != "plain" else {}),
     }
     signature = hashlib.sha256(
         json.dumps(settings, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -331,6 +347,7 @@ def _transcribe_locked(
                 overlap_seconds=overlap_seconds, language=language,
                 keywords=keywords, prompt=prompt, model=model,
                 **({"retain_chunks": False} if not retain_chunks else {}),
+                **({"detail": detail} if detail != "plain" else {}),
             )
             manifest = json.loads(
                 (job_dir / "manifest.json").read_text(encoding="utf-8")
@@ -338,6 +355,7 @@ def _transcribe_locked(
             recognized, detected_languages = assemble_transcript(
                 job_dir, manifest["chunks"],
                 output_format=posixpath.splitext(paths.transcript)[1].lstrip(".").lower(),
+                **({"detail": detail} if detail != "plain" else {}),
             )
             if not recognized.strip():
                 raise NoSpeechDetectedError(
@@ -355,6 +373,7 @@ def _transcribe_locked(
                     model_id=manifest["model"],
                     completed_at=datetime.now(timezone.utc),
                     detected_languages=detected_languages,
+                    detail=detail,
                 ),
             )
             if (manifest["source_sha256"] != settings["source_sha256"]

@@ -8,7 +8,7 @@ import re
 import sys
 from pathlib import Path
 
-from .cloud_run import normalize_language, normalize_output_format, normalize_transcription_context, normalize_transcription_model
+from .cloud_run import normalize_language, normalize_output_format, normalize_transcription_context, normalize_transcription_model, normalize_transcription_detail
 from .cloud_publication import PENDING_RESULTS, CloudPublicationStore, publish_with_checkpoint
 from .cloud_storage import job_workspace
 from .cloud_transfer import CloudWorkspaceTransfer, configured_native_profiles
@@ -17,6 +17,7 @@ from .drive_transcription import DriveTranscriptionError, transcribe_drive
 from .linked_drive import DriveCredential
 from .pipeline import NoSpeechDetectedError
 from .engine import configured_model, model_provider
+from .gemini_transcribe import GeminiTranscriptionError
 
 
 def run_job() -> dict:
@@ -35,6 +36,7 @@ def run_job() -> dict:
     if not re.fullmatch(r"[A-Za-z0-9_-]{20,}", file_id):
         raise ValueError("SCRIBEFLOW_SOURCE_FILE_ID must be a Google Drive file ID")
     model = normalize_transcription_model(os.environ.get("SCRIBEFLOW_REQUEST_MODEL", ""), prompt)
+    detail = normalize_transcription_detail(model or configured_model(), os.environ.get("SCRIBEFLOW_REQUEST_DETAIL", "plain"))
     if model_provider(model or configured_model()) == "OpenAI" and not os.environ.get("OPENAI_API_KEY"):
         raise ValueError("OPENAI_API_KEY is not configured")
     if not envelope or not os.environ.get("SCRIBEFLOW_REQUEST_OWNER"):
@@ -55,7 +57,8 @@ def run_job() -> dict:
                 keywords=keywords, prompt=prompt, language=language,
                 replace_existing=replace_existing, transcript_file_id=transcript_file_id,
                 output_format=output_format,
-                **({"model": model} if model else {}), **publication,
+                **({"model": model} if model else {}),
+                **({"detail": detail} if detail != "plain" else {}), **publication,
             )
         finally:
             if previous_cache is None:
@@ -129,7 +132,7 @@ def main() -> int:
         result = run_job()
     except Exception as exc:
         # Return stable error codes, never raw exception messages or credentials.
-        if isinstance(exc, DriveTranscriptionError):
+        if isinstance(exc, (DriveTranscriptionError, GeminiTranscriptionError)):
             code = exc.code
         elif isinstance(exc, NoSpeechDetectedError):
             code = "no_speech"

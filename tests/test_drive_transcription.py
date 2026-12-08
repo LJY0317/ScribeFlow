@@ -111,6 +111,30 @@ class DriveTranscriptionTests(unittest.TestCase):
         self.transcribe.assert_not_called()
         self.create_transcript.assert_not_called()
 
+    def test_detail_variant_is_separate_and_reused_only_if_recorded(self):
+        gemini = "gemini-3.5-transcribe"
+        self.new_text = stamp_transcript("[speaker segment 1/spk_1] speech", self.sha,
+            replace(self.metadata, provider="Google", model_id=gemini, detail="speakers")).encode()
+        self.transcribe.side_effect = lambda source, **kwargs: {
+            **self.fake_engine(source, **kwargs), "model": gemini,
+        }
+        name = "sample (gemini-3.5-transcribe, speakers).txt"
+        self.assertEqual(self.run_drive(model=gemini, detail="speakers")["status"], "created")
+        self.create_transcript.assert_called_once_with(self.folder, name, self.new_text, "text/plain")
+        self.assertEqual(self.transcribe.call_args.kwargs["detail"], "speakers")
+        self.update_transcript.assert_not_called()
+        self.sibling_transcripts.return_value = [dict(self.target, title=name)]
+        self.read_transcript.return_value = self.new_text
+        self.transcribe.reset_mock()
+        self.assertEqual(self.run_drive(model=gemini, detail="speakers")["status"], "skipped_existing")
+        self.transcribe.assert_not_called()
+        self.read_transcript.return_value = stamp_transcript("plain speech", self.sha,
+            replace(self.metadata, provider="Google", model_id=gemini)).encode()
+        with self.assertRaises(DriveTranscriptionError) as err:
+            self.run_drive(model=gemini, detail="speakers")
+        self.assertEqual(err.exception.code, "destination_conflict")
+        self.transcribe.assert_not_called()
+
     def test_verified_other_format_is_reused_without_paid_work(self):
         self.sibling_transcripts.return_value = [self.target]
         result = self.run_drive(output_format="md")

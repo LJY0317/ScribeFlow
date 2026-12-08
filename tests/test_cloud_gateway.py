@@ -146,6 +146,13 @@ class CloudGatewayTests(unittest.TestCase):
             self.assertIn("'txt'", tool.description)
             self.assertIn("'md'", tool.description)
             self.assertEqual(tool.parameters["properties"]["model"]["enum"], ["", "gpt-transcribe", "gemini-3.5-transcribe"])
+            detail = tool.parameters["properties"]["detail"]
+            self.assertEqual(detail["default"], "plain")
+            self.assertEqual(detail["enum"], ["plain", "speakers", "words", "speakers_and_words"])
+            self.assertNotIn("detail", tool.parameters.get("required", []))
+            for key in ("keywords", "prompt", "language", "model", "detail", "output_format"):
+                self.assertTrue(tool.parameters["properties"][key]["description"])
+            self.assertIn("known and useful", tool.description)
         self.assertIn("file_id", schema.get("required", []))
         self.assertNotIn("keywords", schema.get("required", []))
         self.assertNotIn("prompt", schema.get("required", []))

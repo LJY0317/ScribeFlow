@@ -104,6 +104,26 @@ class PipelineTests(unittest.TestCase):
             from scribeflow.quality import comparable_text
             self.assertEqual(comparable_text(content), comparable_text("테스트 전사문"))
 
+    def test_local_gemini_detail_has_separate_filename_and_provenance(self):
+        from scribeflow.provenance import transcript_detail
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio = root / "conversation.m4a"
+            audio.write_bytes(b"synthetic audio")
+            original = audio.with_suffix(".txt")
+            original.write_text("unchanged prior transcript")
+            with patch("scribeflow.pipeline.cache_root", return_value=root / "cache"), \
+                 patch("scribeflow.pipeline.transcribe_file", side_effect=mocked_engine) as engine:
+                result = transcribe(str(audio), model="gemini-3.5-transcribe", detail="speakers")
+                repeated = transcribe(str(audio), model="gemini-3.5-transcribe", detail="speakers")
+            result_path = Path(result["transcript"])
+            self.assertEqual(result_path.name, "conversation (gemini-3.5-transcribe, speakers).txt")
+            self.assertEqual(result["status"], "created")
+            self.assertEqual(repeated["status"], "skipped_existing")
+            self.assertEqual(transcript_detail(result_path.read_text()), "speakers")
+            self.assertEqual(original.read_text(), "unchanged prior transcript")
+            engine.assert_called_once()
+
     def test_output_format_must_match_requested_filename(self):
         with tempfile.TemporaryDirectory() as directory:
             audio = Path(directory) / "conversation.m4a"

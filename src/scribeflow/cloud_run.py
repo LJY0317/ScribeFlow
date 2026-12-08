@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 
 _FILE_ID = re.compile(r"[A-Za-z0-9_-]{20,}")
@@ -36,6 +36,27 @@ def normalize_transcription_model(model: str = "", prompt: str = "") -> str:
     if model == GEMINI_MODEL and prompt:
         raise ValueError("Use keywords rather than prompt for Gemini transcription")
     return model
+
+
+TranscriptionDetail = Literal["plain", "speakers", "words", "speakers_and_words"]
+DETAIL_CHOICES = ("plain", "speakers", "words", "speakers_and_words")
+
+
+def normalize_transcription_detail(model: str, detail: str = "plain") -> str:
+    from .gemini_transcribe import MODEL as GEMINI_MODEL
+    if detail not in DETAIL_CHOICES:
+        raise ValueError("Select plain, speakers, words, or speakers_and_words")
+    if detail != "plain" and model != GEMINI_MODEL:
+        raise ValueError("Speaker labels and word timestamps currently require explicit Gemini model selection")
+    return detail
+
+
+def transcription_variant(model: str, detail: str = "plain") -> str:
+    from .gemini_transcribe import MODEL as GEMINI_MODEL
+    normalize_transcription_detail(model, detail)
+    if model != GEMINI_MODEL:
+        return ""
+    return f" ({model})" if detail == "plain" else f" ({model}, {detail})"
 
 
 def normalize_transcription_context(
@@ -110,7 +131,7 @@ class CloudRunJobs:
         self, file_id: str, keywords: list[str] | tuple[str, ...] | None = None,
         prompt: str = "", language: str = "auto", *, owner: str, drive_envelope: str,
         replace_existing: bool = False, transcript_file_id: str = "",
-        output_format: str = "txt", model: str = "",
+        output_format: str = "txt", model: str = "", detail: str = "plain",
     ) -> dict:
         """Queue one job with optional vocabulary/context; no audio in gateway."""
         if not _FILE_ID.fullmatch(file_id):
@@ -121,9 +142,12 @@ class CloudRunJobs:
         language = normalize_language(language)
         output_format = normalize_output_format(output_format)
         model = normalize_transcription_model(model, context)
+        detail = normalize_transcription_detail(model, detail)
         variables = [{"name": "SCRIBEFLOW_SOURCE_FILE_ID", "value": file_id}]
         if model:
             variables.append({"name": "SCRIBEFLOW_REQUEST_MODEL", "value": model})
+        if detail != "plain":
+            variables.append({"name": "SCRIBEFLOW_REQUEST_DETAIL", "value": detail})
         if terms:
             variables.append({
                 "name": "SCRIBEFLOW_KEYWORDS_JSON",

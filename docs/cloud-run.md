@@ -153,7 +153,7 @@ gcloud projects add-iam-policy-binding "$GCP_PROJECT" \
   --role="projects/$GCP_PROJECT/roles/ScribeFlowModelPredictor" --condition=None
 ```
 
-같은 역할이 이미 존재하면 권한을 확인하고 재사용합니다. 완전 제거 시 해당 앱 전용 역할과 바인딩도 제거합니다. `transcribe_audio(..., model="gemini-3.5-transcribe")`를 호출하면 별도 모델명 TXT·MD에 저장합니다. 원본 OpenAI 전사문을 교체하는 것은 명시적인 `retranscribe_audio` 요청만 허용합니다. Google SDK 3.8 이상, Python 3.11 이상을 사용하며 Cloud Run은 기존 런타임 서비스 계정 인증을 이용합니다. 로컬 사용은 `scribeflow[gemini]`와 적절한 ADC 및 `GOOGLE_CLOUD_PROJECT`가 필요합니다. 현재 구현은 VERBATIM·언어·키워드와 기존 구간 타임코드를 지원합니다. 화자 분리, 단어 단위 타임스탬프, SMART 편집은 아직 노출하지 않습니다.
+같은 역할이 이미 존재하면 권한을 확인하고 재사용합니다. 완전 제거 시 해당 앱 전용 역할과 바인딩도 제거합니다. `transcribe_audio(..., model="gemini-3.5-transcribe")`를 호출하면 별도 모델명 TXT·MD에 저장합니다. 원본 OpenAI 전사문을 교체하는 것은 명시적인 `retranscribe_audio` 요청만 허용합니다. Google SDK 3.8 이상, Python 3.11 이상을 사용하며 Cloud Run은 기존 런타임 서비스 계정 인증을 이용합니다. 로컬 사용은 `scribeflow[gemini]`와 적절한 ADC 및 `GOOGLE_CLOUD_PROJECT`가 필요합니다. 기본은 VERBATIM·언어 자동 감지·키워드 없음·TXT·`detail="plain"`입니다. 에이전트는 공통 도구의 힌트를 보고 필요한 값만 선택합니다. GPT는 자유 형식 맥락을 지원하고 Gemini는 맥락에서 관련 전문용어만 전달할 수 있습니다. Gemini 선택 시 `detail="speakers"`, `"words"`, `"speakers_and_words"`는 실험적인 선택 옵션이며 별도 전사문을 생성합니다. 화자 번호와 단어 시간은 구간 기준이며 단어 타이밍은 정확도를 낮출 수 있습니다. 약 2분 단위로 보수적으로 분할하는 것은 현재 ScribeFlow의 안정성 제한이며 공급자의 최대 길이와 다릅니다. SMART 편집은 노출하지 않습니다.
 
 **모델 변경(관리자용):** Cloud Run 콘솔에서 `scribeflow-transcribe` Job의 환경변수 `SCRIBEFLOW_TRANSCRIPTION_MODEL`에 해당 OpenAI 전사 API에서 사용할 모델 ID를 설정합니다. 기본값은 `gpt-transcribe`입니다. 현재 SDK의 전사 API·언어 및 키워드 매개변수와 호환되는 모델을 지정하세요. 고정 스냅샷 ID가 제공되면 직접 설정할 수 있습니다. 다음 실행부터 적용되며 모델 변경 자체로 전체 Drive를 갱신하지 않습니다. 사용자가 특정 파일의 전사를 요청하면 공통 정책에서 명시한 상위 모델 관계를 확인해 갱신합니다. 알려지지 않은 모델 변경은 품질 확인 후 명시적으로 재전사를 요청하세요. 모델 ID와 스냅샷이 같은 전사본의 내부 변경 이력은 TXT에서 판별할 수 없습니다.
 

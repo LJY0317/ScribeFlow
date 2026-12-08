@@ -138,13 +138,36 @@ class LosslessAudioTests(unittest.TestCase):
                 self.assertEqual(request["contents"][0].inline_data.data, original)
                 config = request["config"].audio_transcription_config
                 self.assertEqual(config.mode.value, "VERBATIM")
-                self.assertEqual(config.language_codes, ["ko"])
+                self.assertEqual(config.language_codes, ["ko-KR"])
                 self.assertEqual(config.custom_vocabulary, ["OAuth"])
                 cached = json.loads((root / "output" / "transcripts" / "0001.json").read_text())
                 self.assertEqual(cached, {"text": "테스트 결과", "languages": ["ko-KR"]})
                 transcribe_file(source, root / "output", model=MODEL, language="ko", keywords=("OAuth",))
                 generate.assert_called_once()
             self.assertEqual(source.read_bytes(), original)
+
+    def test_gemini_conservative_cap_applies_below_byte_limit(self):
+        from google.genai import types
+        from scribeflow.gemini_transcribe import MODEL, MAX_SECONDS
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = self.make_audio(root, ".m4a", duration=260)
+            original = source.read_bytes()
+            self.assertLess(len(original), MAX_UPLOAD_BYTES)
+            response = types.GenerateContentResponse(candidates=[types.Candidate(
+                finish_reason="STOP", content=types.Content(parts=[types.Part(text="speech")]))])
+            with patch("scribeflow.gemini_transcribe.create_client") as create:
+                generate = create.return_value.models.generate_content
+                generate.return_value = response
+                transcribe_file(source, root / "output", model=MODEL)
+                manifest = json.loads((root / "output" / "manifest.json").read_text())
+                chunks = manifest["chunks"]
+                self.assertGreater(len(chunks), 1)
+                self.assertEqual(generate.call_count, len(chunks))
+                self.assertTrue(all(c["end"] - c["start"] <= MAX_SECONDS for c in chunks))
+                self.assertEqual(chunks[0]["start"], 0)
+                self.assertGreater(chunks[-1]["end"], 259)
+                self.assertEqual(source.read_bytes(), original)
 
     def test_auto_language_omits_api_language_hint(self):
         with tempfile.TemporaryDirectory() as folder:

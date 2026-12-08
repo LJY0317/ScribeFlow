@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from .credentials import get_api_key
 from . import gemini_transcribe
+from .cloud_run import normalize_transcription_detail
 
 MODEL = "gpt-transcribe"
 MAX_UPLOAD_BYTES = 25_000_000  # OpenAI file limit in bytes.
@@ -314,11 +315,12 @@ def transcribe_file(
     source: Path, output: Path, chunk_seconds: int | None = None,
     overlap_seconds: int = 3, language: str = "auto",
     keywords: tuple[str, ...] = (), prompt: str = "",
-    *, model: str | None = None, retain_chunks: bool = True,
+    *, model: str | None = None, retain_chunks: bool = True, detail: str = "plain",
 ) -> Path:
     """Transcribe the original file when possible, otherwise stream-copy chunks."""
     model = model if model is not None else configured_model()
     gemini = model == gemini_transcribe.MODEL
+    detail = normalize_transcription_detail(model, detail)
     if gemini and prompt:
         raise ValueError("Gemini transcription supports keywords, not arbitrary context prompts.")
     api_key = None if gemini else get_api_key()
@@ -365,6 +367,7 @@ def transcribe_file(
         "prompt": prompt,
         "chunk_seconds": chunk_seconds,
         "overlap_seconds": overlap_seconds,
+        **({"detail": detail} if detail != "plain" else {}),
     }
     manifest = output / "manifest.json"
     chunk_dir = output / "audio_chunks"
@@ -457,8 +460,11 @@ def transcribe_file(
             file=sys.stderr, flush=True,
         )
         if gemini:
+            if chunk.duration > gemini_transcribe.MAX_SECONDS:
+                raise ValueError("Existing Gemini chunk exceeds the conservative duration cap; do not retry blindly")
             text, detected_languages = gemini_transcribe.transcribe_chunk(
                 client, audio_path, language=language, keywords=keywords,
+                **({"detail": detail, "chunk_index": chunk.index} if detail != "plain" else {}),
             )
         else:
             payload = {"model": model}

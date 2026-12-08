@@ -8,11 +8,12 @@ import hashlib
 import json
 import logging
 import os
-from typing import Literal
+from typing import Annotated, Literal
+from pydantic import Field
 from fastmcp import Context
 
 from .cloud_dedup import DeduplicatingCloudRunJobs, FirestoreJobClaims, DATABASE
-from .cloud_run import _FILE_ID, CloudRunJobs, CloudRunTarget, normalize_transcription_model
+from .cloud_run import _FILE_ID, CloudRunJobs, CloudRunTarget, normalize_transcription_model, normalize_transcription_detail, TranscriptionDetail
 from .cloud_transfer import configured_native_profiles
 from .cloud_publication import CloudPublicationStore, approval_prompt, approval_reply, resume_publication
 from .drive_mcp import DriveApprovalChallenge, DriveMCP, PROTOCOL_VERSION
@@ -26,6 +27,16 @@ from .linked_drive import (
     list_shared_drives,
     search_files,
 )
+
+# Shared optional field guidance for every MCP host.
+Keywords = Annotated[list[str] | None, Field(description="Only likely spoken names or terms from known recording context; omit if unknown.")]
+ContextHint = Annotated[str, Field(description="Brief factual recording context when useful; GPT only. For Gemini use literal keywords instead.")]
+LanguageHint = Annotated[str, Field(description="Auto-detect by default; hint a known language code such as ko or en only when helpful.")]
+ModelChoice = Annotated[Literal["", "gpt-transcribe", "gemini-3.5-transcribe"], Field(description="Omit for the configured default. Explicit Gemini enables optional speaker labels or word timing.")]
+DetailChoice = Annotated[TranscriptionDetail, Field(description="Plain by default; speakers, words or speakers_and_words only when useful (Gemini only, experimental; word timing can reduce accuracy; speaker labels are segment-local).")]
+OutputChoice = Annotated[Literal["txt", "md"], Field(description="TXT by default; Markdown if requested.")]
+_AGENT_HINTS = ("Use optional hints only when known and useful; otherwise keep defaults without asking. "
+                "Do not invent hints or switch paid models silently. Output format: 'txt' or 'md'. ")
 
 _GOOGLE_PROFILE = "https://www.googleapis.com/auth/userinfo.profile"
 _GOOGLE_EMAIL = "https://www.googleapis.com/auth/userinfo.email"
@@ -246,12 +257,15 @@ def create_server():
             result["download_blocker"] = "native_profile_required"
         return result
 
-    async def start(file_id, keywords, prompt, retry, language, *, replace_existing=False, transcript_file_id="", output_format="txt", model=""):
+    async def start(file_id, keywords, prompt, retry, language, *, replace_existing=False, transcript_file_id="", output_format="txt", model="", detail="plain"):
         token = _require_owner(emails)
         options = {}
         model = normalize_transcription_model(model, prompt.strip())
+        detail = normalize_transcription_detail(model, detail)
         if model:
             options["model"] = model
+        if detail != "plain":
+            options["detail"] = detail
         if transcript_file_id:
             if not replace_existing or not _FILE_ID.fullmatch(transcript_file_id):
                 raise ValueError("An existing Drive transcript ID is required for explicit replacement")
@@ -280,15 +294,9 @@ def create_server():
     @server.tool(
         description=(
             "Transcribe one Google Drive audio by file ID; incurs selected provider API charges. "
-            "Omit model for the configured default; explicitly select 'gpt-transcribe' or 'gemini-3.5-transcribe'. "
-            "Gemini writes a separate model-qualified TXT/Markdown sibling; it never replaces the ordinary transcript. "
-            "Gemini supports language and keywords, not arbitrary prompt. "
-            "If another model is running for this source, wait for completion before requesting the other model. "
-            "Optional keywords are literal names or terms that may be spoken; "
-            "prompt is brief factual context, never invented dialogue. "
-            "language defaults to automatic detection ('auto'); use 'ko', 'en', "
-            "or another supported code to hint a known language. "
-            "output_format selects one output file: 'txt' (default, plain text) or 'md' (Markdown). "
+            + _AGENT_HINTS +
+            "Gemini writes a separate model/detail-qualified sibling, preserving the ordinary transcript. "
+            "Wait for any active job on the same source to finish before requesting a different model or detail. "
             "Matching adjacent TXT or Markdown transcripts are reused without another paid request unless "
             "their recorded OpenAI model has a supported upgrade and their body checksum matches. "
             "A supported upgrade re-transcribes and updates the existing file in its original format and location, "
@@ -302,11 +310,11 @@ def create_server():
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True),
     )
     async def transcribe_audio(
-        file_id: str, keywords: list[str] | None = None, prompt: str = "",
-        retry: bool = False, language: str = "auto", output_format: Literal["txt", "md"] = "txt",
-        model: Literal["", "gpt-transcribe", "gemini-3.5-transcribe"] = "",
+        file_id: str, keywords: Keywords = None, prompt: ContextHint = "",
+        retry: bool = False, language: LanguageHint = "auto", output_format: OutputChoice = "txt",
+        model: ModelChoice = "", detail: DetailChoice = "plain",
     ) -> dict:
-        return await start(file_id, keywords, prompt, retry, language, output_format=output_format, model=model)
+        return await start(file_id, keywords, prompt, retry, language, output_format=output_format, model=model, detail=detail)
 
     @server.tool(
         description=(
@@ -314,6 +322,7 @@ def create_server():
             "or explicitly selected Google Gemini 3.5 Transcribe model and replace the existing ScribeFlow transcript in place. "
             "This incurs the selected provider's charges. "
             "Only use when the user explicitly requests replacing that transcription. "
+            + _AGENT_HINTS +
             "output_format must match the existing file: 'txt' (default, plain text) or 'md' (Markdown). "
             "Requires an existing transcript whose recorded source SHA-256 matches the audio. "
             "Set transcript_file_id to select the existing transcript explicitly, including after it has moved to another Drive folder; "
@@ -323,13 +332,13 @@ def create_server():
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True),
     )
     async def retranscribe_audio(
-        file_id: str, keywords: list[str] | None = None, prompt: str = "",
-        language: str = "auto", transcript_file_id: str = "", output_format: Literal["txt", "md"] = "txt",
-        model: Literal["", "gpt-transcribe", "gemini-3.5-transcribe"] = "",
+        file_id: str, keywords: Keywords = None, prompt: ContextHint = "",
+        language: LanguageHint = "auto", transcript_file_id: str = "", output_format: OutputChoice = "txt",
+        model: ModelChoice = "", detail: DetailChoice = "plain",
     ) -> dict:
         return await start(
             file_id, keywords, prompt, True, language, replace_existing=True,
-            transcript_file_id=transcript_file_id, output_format=output_format, model=model,
+            transcript_file_id=transcript_file_id, output_format=output_format, model=model, detail=detail,
         )
 
     @server.tool(

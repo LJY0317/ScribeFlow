@@ -70,6 +70,7 @@ class TranscriptMetadata:
     completed_at: datetime
     snapshot: str | None = None
     detected_languages: tuple[str, ...] = ()
+    detail: str = "plain"
 
 
 def source_fingerprint(transcript: str) -> str | None:
@@ -88,6 +89,12 @@ def transcript_model(transcript: str) -> dict | None:
     if details["snapshot"] == "미공개":
         details["snapshot"] = None
     return details
+
+
+def transcript_detail(transcript: str) -> str:
+    footer = _FOOTER.search(transcript)
+    match = re.search(r" \| Transcript SHA256: [0-9a-f]{64} \| Detail: (speakers_and_words|speakers|words)(?= \| Provider:)", footer["metadata"] or "") if footer else None
+    return match[1] if match else "plain"
 
 
 def strip_transcript_footer(transcript: str) -> str:
@@ -119,7 +126,8 @@ def stamp_transcript(
             f" | Size: {metadata.source_size_bytes:,} bytes"
             f" | Detected languages: {detected_languages}"
             f" | Transcript SHA256: {_body_sha256(transcript + separator)}"
-            f" | Provider: {metadata.provider} | Model ID: {metadata.model_id}"
+            + (f" | Detail: {metadata.detail}" if metadata.detail != "plain" else "")
+            + f" | Provider: {metadata.provider} | Model ID: {metadata.model_id}"
             f" | Snapshot: {metadata.snapshot or '미공개'} | Transcribed at: {completed_at}"
             f" | ScribeFlow version: {__version__} -->\n"
         )

@@ -217,6 +217,21 @@ class DeduplicationTests(unittest.TestCase):
         self.assertNotIn("operation", other)
         self.backend.start.assert_called_once()
 
+    def test_inference_failure_keeps_safe_error_code_without_allowing_retry(self):
+        self.start(FILE_ID)
+        self.backend.status.return_value = {"status": "failed", "operation": OPERATION, "execution": "execution-a"}
+        self.claims.results["execution-a"] = ("google-a", {"result": "failed", "error_code": "gemini_max_tokens"})
+        self.claims.pending["execution-a"] = {"fields": {"owner": {"stringValue": "google-a"},
+            "state": {"stringValue": "inference_started"}, "expires_unix": {"integerValue": "4102444800"}}}
+        status = self.jobs.status(OPERATION, owner="google-a")
+        self.assertEqual(status["status"], "publication_inference_unconfirmed")
+        self.assertEqual(status["error_code"], "gemini_max_tokens")
+        self.assertTrue(status["publication_recovery_only"])
+        self.assertEqual(self.start(FILE_ID, retry=True)["status"], "publication_inference_unconfirmed")
+        self.backend.start.assert_called_once()
+        with self.assertRaises(PermissionError):
+            self.jobs.status(OPERATION, owner="google-b")
+
     def test_uncertain_network_response_does_not_auto_resubmit(self):
         self.backend.start.side_effect = TimeoutError("unknown Cloud Run result")
         with self.assertRaises(TimeoutError):

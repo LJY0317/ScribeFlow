@@ -57,13 +57,14 @@ class CloudWorkerTests(unittest.TestCase):
             self.assertFalse(private.exists())
 
     def test_gemini_uses_worker_identity_not_openai_key(self):
-        env = {**self.env, "SCRIBEFLOW_REQUEST_MODEL": "gemini-3.5-transcribe"}
+        env = {**self.env, "SCRIBEFLOW_REQUEST_MODEL": "gemini-3.5-transcribe", "SCRIBEFLOW_REQUEST_DETAIL": "speakers"}
         env.pop("OPENAI_API_KEY")
         with patch.dict(os.environ, env, clear=True), \
              patch("scribeflow.cloud_worker.DriveCredential.open"), \
              patch("scribeflow.cloud_worker.transcribe_drive", return_value={"ok":True}) as transcribe:
             self.assertTrue(run_job()["ok"])
             self.assertEqual(transcribe.call_args.kwargs["model"], "gemini-3.5-transcribe")
+            self.assertEqual(transcribe.call_args.kwargs["detail"], "speakers")
 
     def test_job_error_does_not_log_secret(self):
         with patch("scribeflow.cloud_worker.run_job", side_effect=RuntimeError("API KEY SECRET")):

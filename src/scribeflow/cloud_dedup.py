@@ -21,7 +21,7 @@ from typing import Any
 
 from .cloud_run import (
     _FILE_ID, CloudRunJobs, normalize_language, normalize_output_format,
-    normalize_transcription_context, normalize_transcription_model,
+    normalize_transcription_context, normalize_transcription_model, normalize_transcription_detail,
 )
 
 COLLECTION = "scribeflow_job_claims"
@@ -257,7 +257,9 @@ class DeduplicatingCloudRunJobs:
         elif execution and result.get("status") in ("completed", "failed"):
             result["result_available"] = False
         if publication:
-            if result.get("result") != publication.get("result"):
+            if (result.get("result") != publication.get("result")
+                    and not (publication.get("result") == "publication_inference_unconfirmed"
+                             and result.get("result") == "failed")):
                 result.pop("error_code", None)
             result.update(publication)
             result.pop("result_available", None)
@@ -275,7 +277,7 @@ class DeduplicatingCloudRunJobs:
         self, key: str, claim: dict, file_id: str,
         keywords: tuple[str, ...], prompt: str, language: str, replace_existing: bool,
         drive_envelope: str, transcript_file_id: str = "", output_format: str = "txt",
-        model: str = "",
+        model: str = "", detail: str = "plain",
     ) -> dict:
         # If Cloud Run accepted this request but its response was lost, the
         # claim stays pending. This is intentionally not auto-retried.
@@ -283,6 +285,7 @@ class DeduplicatingCloudRunJobs:
             file_id, keywords=keywords, prompt=prompt, language=language,
             replace_existing=replace_existing,
             **({"model": model} if model else {}),
+            **({"detail": detail} if detail != "plain" else {}),
             **({"output_format": output_format} if output_format != "txt" else {}),
             **({"transcript_file_id": transcript_file_id} if transcript_file_id else {}),
             drive_envelope=drive_envelope, owner=claim["fields"]["owner"]["stringValue"],
@@ -300,7 +303,7 @@ class DeduplicatingCloudRunJobs:
         self, file_id: str, keywords: list[str] | tuple[str, ...] | None = None,
         prompt: str = "", retry: bool = False, language: str = "auto",
         *, owner: str, drive_envelope: str, replace_existing: bool = False,
-        transcript_file_id: str = "", output_format: str = "txt", model: str = "",
+        transcript_file_id: str = "", output_format: str = "txt", model: str = "", detail: str = "plain",
     ) -> dict:
         if not isinstance(file_id, str) or not _FILE_ID.fullmatch(file_id):
             raise ValueError("A valid Google Drive file ID is required")
@@ -310,12 +313,13 @@ class DeduplicatingCloudRunJobs:
         language = normalize_language(language)
         output_format = normalize_output_format(output_format)
         model = normalize_transcription_model(model, prompt)
+        detail = normalize_transcription_detail(model, detail)
         if not isinstance(retry, bool):
             raise ValueError("retry must be a boolean")
         def submit(claim: dict) -> dict:
             return self._submit(
                 key, claim, file_id, normalized, prompt, language, replace_existing, drive_envelope,
-                transcript_file_id, output_format, model,
+                transcript_file_id, output_format, model, detail,
             )
 
         key = hashlib.sha256(file_id.encode("utf-8")).hexdigest()
