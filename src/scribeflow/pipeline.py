@@ -287,6 +287,7 @@ def transcribe(
     retain_chunks: bool = True,
     model: str | None = None,
     detail: str = "plain",
+    before_request=None,
 ) -> dict:
     """Create exactly one adjacent TXT or Markdown file; preserve failed jobs for retry."""
     keywords, prompt = normalize_transcription_context(keywords, prompt)
@@ -310,6 +311,8 @@ def transcribe(
     cache.mkdir(parents=True, exist_ok=True, mode=0o700)
     clean_cache(cache)
     if remote:
+        if before_request is not None:
+            raise ValueError("Connection checkpoints require a staged local audio file")
         return _transcribe_drive_cli(
             source, output, requested_id=requested_id, cache=cache, output_format=output_format,
             replace_existing=replace_existing, transcript_file_id=transcript_file_id,
@@ -340,6 +343,7 @@ def transcribe(
             **({"source_drive_file_id": source_drive_file_id} if source_drive_file_id else {}),
             alternate_transcript=alternate,
             **({"detail": detail} if detail != "plain" else {}),
+            **({"before_request": before_request} if before_request is not None else {}),
         )
 
 
@@ -350,6 +354,7 @@ def _transcribe_locked(
     source_filename: str | None = None, retain_chunks: bool = True,
     alternate_transcript: str | None = None, detail: str = "plain",
     source_drive_file_id: str | None = None,
+    before_request=None,
 ) -> dict:
     """Select one local output while holding the destination lock."""
     local_source = Path(paths.source).resolve(strict=True)
@@ -413,6 +418,7 @@ def _transcribe_locked(
                 keywords=keywords, prompt=prompt, model=model,
                 **({"retain_chunks": False} if not retain_chunks else {}),
                 **({"detail": detail} if detail != "plain" else {}),
+                **({"before_request": before_request} if before_request is not None else {}),
             )
             manifest = json.loads(
                 (job_dir / "manifest.json").read_text(encoding="utf-8")

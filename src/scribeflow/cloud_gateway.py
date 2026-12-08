@@ -327,6 +327,8 @@ def create_server():
         if not _FILE_ID.fullmatch(file_id):
             raise ValueError("A valid Google Drive file ID is required")
         credential = DriveCredential.from_connection(token)
+        if not credential.connection_grant:
+            raise PermissionError("Missing verified connection binding; reconnect before starting a job")
         file = await asyncio.to_thread(check_file, credential, file_id, **transfer_options(token))
         if file.get("download_blocker") == "mcp_size_limit":
             if native_profiles:

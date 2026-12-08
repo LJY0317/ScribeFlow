@@ -1,9 +1,12 @@
 import os
+import time
 from pathlib import Path
 import unittest
 from unittest.mock import patch
 
 from scribeflow.cloud_worker import main, run_job
+from scribeflow.cloud_grant import ConnectionRevoked, ConnectionCheckFailed
+from scribeflow.linked_drive import DriveCredential
 
 
 class CloudWorkerTests(unittest.TestCase):
@@ -60,11 +63,48 @@ class CloudWorkerTests(unittest.TestCase):
         env = {**self.env, "SCRIBEFLOW_REQUEST_MODEL": "gemini-3.5-transcribe", "SCRIBEFLOW_REQUEST_DETAIL": "speakers"}
         env.pop("OPENAI_API_KEY")
         with patch.dict(os.environ, env, clear=True), \
-             patch("scribeflow.cloud_worker.DriveCredential.open"), \
+             patch("scribeflow.cloud_worker.DriveCredential.open", return_value=object()), \
              patch("scribeflow.cloud_worker.transcribe_drive", return_value={"ok":True}) as transcribe:
             self.assertTrue(run_job()["ok"])
             self.assertEqual(transcribe.call_args.kwargs["model"], "gemini-3.5-transcribe")
             self.assertEqual(transcribe.call_args.kwargs["detail"], "speakers")
+
+    def test_revoked_or_unbound_production_job_stops_before_drive_or_inference(self):
+        binding = "sf-oauth-v2-" + "a" * 64 + "__" + "b" * 43
+        live = DriveCredential("fake", int(time.time()) + 3600, binding, "google-user")
+        legacy = DriveCredential("fake", int(time.time()) + 3600)
+        wrong = DriveCredential("fake", int(time.time()) + 3600, binding, "another-user")
+        env = {**self.env, "GOOGLE_CLOUD_PROJECT": "demo-synthetic", "CLOUD_RUN_JOB": "worker"}
+        with patch.dict(os.environ, env, clear=True), \
+             patch("scribeflow.cloud_worker.transcribe_drive") as transcribe, \
+             patch("google.auth.default", return_value=(object(), None)), \
+             patch("google.auth.transport.requests.AuthorizedSession"), \
+             patch("scribeflow.cloud_worker.GrantCheckpoint") as checkpoint:
+            for invalid in (legacy, wrong):
+                with patch("scribeflow.cloud_worker.DriveCredential.open", return_value=invalid):
+                    with self.assertRaises(ConnectionCheckFailed):
+                        run_job()
+            checkpoint.assert_not_called()
+            checkpoint.return_value.side_effect = ConnectionRevoked("fake grant revoked")
+            with patch("scribeflow.cloud_worker.DriveCredential.open", return_value=live):
+                with self.assertRaises(ConnectionRevoked):
+                    run_job()
+            transcribe.assert_not_called()
+
+    def test_bound_worker_passes_checkpoints_to_drive_workflow(self):
+        binding = "sf-oauth-v2-" + "a" * 64 + "__" + "b" * 43
+        live = DriveCredential("fake", int(time.time()) + 3600, binding, "google-user")
+        env = {**self.env, "GOOGLE_CLOUD_PROJECT": "demo-synthetic", "CLOUD_RUN_JOB": "worker"}
+        with patch.dict(os.environ, env, clear=True), \
+             patch("scribeflow.cloud_worker.DriveCredential.open", return_value=live), \
+             patch("google.auth.default", return_value=(object(), None)), \
+             patch("google.auth.transport.requests.AuthorizedSession") as session, \
+             patch("scribeflow.cloud_worker.GrantCheckpoint") as checkpoint, \
+             patch("scribeflow.cloud_worker.transcribe_drive", return_value={"ok": True}) as transcribe:
+            self.assertTrue(run_job()["ok"])
+            checkpoint.assert_called_once_with("demo-synthetic", session.return_value.__enter__.return_value, binding)
+            checkpoint.return_value.assert_called_once_with()
+            self.assertIs(transcribe.call_args.kwargs["authorization_check"], checkpoint.return_value)
 
     def test_job_error_does_not_log_secret(self):
         with patch("scribeflow.cloud_worker.run_job", side_effect=RuntimeError("API KEY SECRET")):

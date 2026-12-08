@@ -17,6 +17,20 @@ class DriveMCPTests(unittest.TestCase):
     def setUp(self):
         self.drive = DriveMCP(SimpleNamespace(access_token="test-token"))
 
+    def test_revocation_blocks_new_mcp_calls_and_native_download(self):
+        from unittest.mock import Mock
+        from scribeflow.cloud_grant import ConnectionRevoked
+        check = Mock(side_effect=ConnectionRevoked("revoked"))
+        native = Mock()
+        drive = DriveMCP(SimpleNamespace(access_token="test-token"), binary_transfer=native, authorization_check=check)
+        with patch.object(drive, "_call_async") as call:
+            with self.assertRaises(ConnectionRevoked):
+                drive.metadata("test-file")
+            call.assert_not_called()
+        with self.assertRaises(ConnectionRevoked):
+            drive.download_to({"id": "test-file"}, Path("unused"))
+        native.download.assert_not_called()
+
     def test_uses_stateless_sdk_and_no_data_cache(self):
         with patch("fastmcp.Client") as client, patch(
             "fastmcp.client.transports.StreamableHttpTransport"

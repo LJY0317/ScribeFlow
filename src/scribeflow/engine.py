@@ -339,7 +339,7 @@ def transcribe_file(
     source: Path, output: Path, chunk_seconds: int | None = None,
     overlap_seconds: int = 3, language: str = "auto",
     keywords: tuple[str, ...] = (), prompt: str = "",
-    *, model: str | None = None, retain_chunks: bool = True, detail: str = "plain",
+    *, model: str | None = None, retain_chunks: bool = True, detail: str = "plain", before_request=None,
 ) -> Path:
     """Transcribe the original file when possible, otherwise stream-copy chunks."""
     model = model if model is not None else configured_model()
@@ -505,6 +505,8 @@ def transcribe_file(
                 raise ValueError(f"{name} audio chunk exceeds the validated upload cap")
             if max_seconds is not None and chunk.duration > max_seconds:
                 raise ValueError("Existing Gemini chunk exceeds the current duration cap")
+            if before_request is not None:
+                before_request()
             if client is None:
                 if gemini:
                     client = gemini_transcribe.create_client()

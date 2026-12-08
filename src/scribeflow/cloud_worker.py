@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 from .cloud_run import normalize_language, normalize_output_format, normalize_transcription_context, normalize_transcription_model, normalize_transcription_detail
@@ -18,6 +19,28 @@ from .linked_drive import DriveCredential
 from .pipeline import NoSpeechDetectedError
 from .engine import configured_model, model_provider
 from .gemini_transcribe import GeminiTranscriptionError
+from .cloud_grant import GrantCheckpoint, ConnectionRevoked, ConnectionCheckFailed
+
+
+@contextmanager
+def _job_authorization(credential, owner):
+    # A production execution must never silently fall back to a subject-wide
+    # authorization. Old envelopes remain readable for local compatibility.
+    key = getattr(credential, "connection_grant", "")
+    if key == "":
+        if os.environ.get("CLOUD_RUN_JOB"):
+            raise ConnectionCheckFailed("Production job lacks a verified connection binding")
+        yield None
+        return
+    if not isinstance(key, str) or credential.owner != owner:
+        raise ConnectionCheckFailed("Job owner does not match the original connection")
+    from google.auth import default
+    from google.auth.transport.requests import AuthorizedSession
+    credentials, _ = default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    with AuthorizedSession(credentials) as session:
+        check = GrantCheckpoint(os.environ["GOOGLE_CLOUD_PROJECT"], session, key)
+        check()
+        yield check
 
 
 def run_job() -> dict:
@@ -44,12 +67,14 @@ def run_job() -> dict:
 
     profile = configured_native_profiles().get(os.environ["SCRIBEFLOW_REQUEST_OWNER"])
     credential = DriveCredential.open(envelope, file_id)
-    with job_workspace() as private:
+    with _job_authorization(credential, os.environ["SCRIBEFLOW_REQUEST_OWNER"]) as authorization_check, job_workspace() as private:
         previous_cache = os.environ.get("SCRIBEFLOW_CACHE_DIR")
         os.environ["SCRIBEFLOW_CACHE_DIR"] = str(private / "cache")
         try:
             publication = {"publish_callback": _checkpoint_publication,
                            "before_inference": _mark_inference} if _execution_resource() else {}
+            if authorization_check is not None:
+                publication["authorization_check"] = authorization_check
             if profile is not None:
                 publication["binary_transfer"] = CloudWorkspaceTransfer(credential, file_id, private, profile)
             return transcribe_drive(
@@ -136,6 +161,8 @@ def main() -> int:
             code = exc.code
         elif isinstance(exc, NoSpeechDetectedError):
             code = "no_speech"
+        elif isinstance(exc, (ConnectionRevoked, ConnectionCheckFailed)):
+            code = exc.code
         elif isinstance(exc, PermissionError):
             code = "permission_denied"
         elif isinstance(exc, DriveApprovalRequired):

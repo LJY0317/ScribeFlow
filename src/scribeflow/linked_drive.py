@@ -21,19 +21,33 @@ _FOLDER = "application/vnd.google-apps.folder"
 class DriveCredential:
     access_token: str
     expires_at: int
+    connection_grant: str = ""
+    owner: str = ""
 
     @classmethod
     def from_connection(cls, token):
         if DRIVE_SCOPE not in token.scopes:
             raise PermissionError("Reconnect this Google account and allow Google Drive access")
-        return cls(token.token, int(token.expires_at or 0))
+        from .cloud_grant import CONNECTION_CLAIM, valid_grant_key
+        claims = getattr(token, "claims", {}) or {}
+        key = claims.get(CONNECTION_CLAIM, "")
+        owner = str(claims.get("sub") or "") if key else ""
+        if key and (not valid_grant_key(key) or not owner):
+            raise PermissionError("Invalid connection binding")
+        return cls(token.token, int(token.expires_at or 0), key, owner)
 
     def seal(self, file_id: str) -> str:
         from cryptography.fernet import Fernet
 
         if self.expires_at - time.time() < MIN_TOKEN_SECONDS:
             raise PermissionError("Google Drive authorization is too close to expiry; reconnect and retry")
-        payload = json.dumps([file_id, self.access_token, self.expires_at]).encode()
+        from .cloud_grant import valid_grant_key
+        if self.connection_grant and (not valid_grant_key(self.connection_grant) or not self.owner):
+            raise PermissionError("Invalid connection binding")
+        fields = [file_id, self.access_token, self.expires_at]
+        if self.connection_grant:
+            fields += [self.connection_grant, self.owner]
+        payload = json.dumps(fields).encode()
         return Fernet(os.environ["SCRIBEFLOW_DRIVE_JOB_KEY"]).encrypt(payload).decode()
 
     @classmethod
@@ -41,10 +55,18 @@ class DriveCredential:
         from cryptography.fernet import Fernet
 
         payload = Fernet(os.environ["SCRIBEFLOW_DRIVE_JOB_KEY"]).decrypt(envelope)
-        bound_file, token, expires_at = json.loads(payload)
-        if bound_file != file_id or expires_at - time.time() < JOB_TIMEOUT_SECONDS + 60:
+        from .cloud_grant import valid_grant_key
+        fields = json.loads(payload)
+        if not isinstance(fields, list) or len(fields) not in (3, 5):
+            raise PermissionError("Invalid job authorization binding")
+        bound_file, token, expires_at = fields[:3]
+        key, owner = fields[3:] if len(fields) == 5 else ("", "")
+        if len(fields) == 5 and (not valid_grant_key(key) or not isinstance(owner, str) or not owner):
+            raise PermissionError("Invalid job authorization binding")
+        if (bound_file != file_id or not isinstance(token, str) or not token
+                or type(expires_at) is not int or expires_at - time.time() < JOB_TIMEOUT_SECONDS + 60):
             raise PermissionError("The job's Google Drive authorization is invalid or expires too soon")
-        return cls(token, expires_at)
+        return cls(token, expires_at, key, owner)
 
 
 def search_files(

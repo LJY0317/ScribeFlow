@@ -167,10 +167,11 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
                      output_format: str = "txt", replace_existing: bool = False,
                      transcript_file_id: str = "", output_name: str | None = None,
                      elicitation_handler=None, binary_transfer=None, publish_callback=None,
-                     before_inference=None, model: str | None = None, detail: str = "plain", **hints) -> dict:
+                     before_inference=None, authorization_check=None, model: str | None = None, detail: str = "plain", **hints) -> dict:
     """One official Google MCP workflow for local and remote transcription."""
     output_format = normalize_output_format(output_format)
-    drive = DriveMCP(credential, elicitation_handler=elicitation_handler, binary_transfer=binary_transfer)
+    drive = DriveMCP(credential, elicitation_handler=elicitation_handler, binary_transfer=binary_transfer,
+                     **({"authorization_check": authorization_check} if authorization_check is not None else {}))
     source = drive.metadata(file_id)
     name = source["title"]
     suffix = Path(name).suffix.lower()
@@ -275,15 +276,20 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
     elif not parent_id or not can_add_to_folder(drive.metadata(parent_id)):
         raise PermissionError("The connected account cannot create a transcript beside the recording")
 
+    if authorization_check is not None:
+        authorization_check()
     if before_inference is not None:
         before_inference(output_format)
     result = transcribe(str(audio), output_format=output_format, source_filename=name,
                         source_drive_file_id=file_id,
                         retain_chunks=False,
+                        **({"before_request": authorization_check} if authorization_check is not None else {}),
                         **({"model": model} if model != configured_model() else {}),
                         **({"detail": detail} if detail != "plain" else {}), **hints)
     if not result.get("ok"):
         return result
+    if authorization_check is not None:
+        authorization_check()
     data = Path(result["transcript"]).read_bytes()
     draft = PublicationDraft(
         source=source, source_sha=source_sha, desired=desired, selected=selected,

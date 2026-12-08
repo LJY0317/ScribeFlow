@@ -85,12 +85,13 @@ def _object_result(result, tool: str) -> dict:
 
 class DriveMCP:
     def __init__(self, credential, *, elicitation_handler=None, binary_transfer=None,
-                 defer_approval=False, approval_reply=None):
+                 defer_approval=False, approval_reply=None, authorization_check=None):
         self.credential = credential
         self.elicitation_handler = elicitation_handler
         self.binary_transfer = binary_transfer
         self.defer_approval = defer_approval
         self.approval_reply = approval_reply
+        self.authorization_check = authorization_check
 
     async def _call_async(self, tool: str, args: dict, *, response_limit: int) -> dict:
         from fastmcp import Client
@@ -152,6 +153,8 @@ class DriveMCP:
             raise DriveMCPError(f"Google Drive MCP {tool}: {type(exc).__name__}") from None
 
     def call(self, tool: str, args: dict, *, response_limit: int = _MIB) -> dict:
+        if self.authorization_check is not None:
+            self.authorization_check()
         return asyncio.run(self._call_async(tool, args, response_limit=response_limit))
 
     def metadata(self, file_id: str) -> dict:
@@ -221,6 +224,8 @@ class DriveMCP:
 
     def download_to(self, record: dict, destination: Path) -> str:
         if self.binary_transfer is not None:
+            if self.authorization_check is not None:
+                self.authorization_check()
             from .drive_transfer import DriveTransferError
             try:
                 return self.binary_transfer.download(self, record, destination)

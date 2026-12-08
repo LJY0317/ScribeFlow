@@ -79,6 +79,29 @@ class DriveTranscriptionTests(unittest.TestCase):
     def run_drive(self, **kwargs):
         return transcribe_drive(self.credential, self.audio_id, self.root, **kwargs)
 
+    def test_revoked_before_inference_never_submits_or_publishes(self):
+        from unittest.mock import Mock
+        from scribeflow.cloud_grant import ConnectionRevoked
+        guard = Mock(side_effect=ConnectionRevoked("revoked"))
+        before = Mock()
+        with self.assertRaises(ConnectionRevoked):
+            self.run_drive(authorization_check=guard, before_inference=before)
+        self.transcribe.assert_not_called()
+        before.assert_not_called()
+        self.create_transcript.assert_not_called()
+
+    def test_revoked_after_inference_does_not_store_or_publish_draft(self):
+        from unittest.mock import Mock
+        from scribeflow.cloud_grant import ConnectionRevoked
+        guard = Mock(side_effect=[None, ConnectionRevoked("revoked")])
+        publish = Mock()
+        with self.assertRaises(ConnectionRevoked):
+            self.run_drive(authorization_check=guard, publish_callback=publish)
+        self.transcribe.assert_called_once()
+        self.assertIs(self.transcribe.call_args.kwargs["before_request"], guard)
+        publish.assert_not_called()
+        self.create_transcript.assert_not_called()
+
     def test_new_markdown_is_uploaded_by_parent_id_with_actual_returned_id(self):
         result = self.run_drive(output_format="md")
         self.download_file.assert_called_once_with(self.source, self.root / "audio.m4a")

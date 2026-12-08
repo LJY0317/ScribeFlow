@@ -225,6 +225,13 @@ class LocalOAuthTests(unittest.IsolatedAsyncioTestCase):
                      patch.object(self.other_auth._token_validator, "verify_token", side_effect=self.verifier), \
                      patch.object(self.auth, "_upstream_oauth_client", side_effect=AssertionError("no upstream revocation")):
                     self.assertIsNotNone(await self.other_auth.load_access_token(access_a))
+                    from scribeflow.cloud_grant import CONNECTION_CLAIM
+                    a_claims = (await self.other_auth.load_access_token(access_a)).claims
+                    b_claims = (await self.other_auth.load_access_token(access_b)).claims
+                    self.assertEqual(a_claims["sub"], b_claims["sub"])
+                    self.assertEqual(a_claims[CONNECTION_CLAIM], self.auth._grant_key(ua.upstream_token_id))
+                    self.assertEqual(b_claims[CONNECTION_CLAIM], self.auth._grant_key(ub.upstream_token_id))
+                    self.assertNotEqual(a_claims[CONNECTION_CLAIM], b_claims[CONNECTION_CLAIM])
                     wrong = await http.post("/revoke", data={"client_id": b, "token": access_a})
                     self.assertEqual(wrong.status_code, 200, wrong.text)
                     wrong_refresh = await http.post("/revoke", data={"client_id": b, "token": refresh_a.token})

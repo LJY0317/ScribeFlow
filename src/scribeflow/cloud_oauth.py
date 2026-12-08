@@ -29,10 +29,9 @@ from mcp.shared.inbound import MCP_PROTOCOL_VERSION_HEADER
 from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route, request_response
+from .cloud_grant import CONNECTION_CLAIM, UPSTREAM_COLLECTION, REVOKED_FIELD as _REVOKED, denial_key
 
 
-UPSTREAM_COLLECTION = "mcp-upstream-tokens"
-_REVOKED = "scribeflow_revoked"
 # Longer than every in-flight Gateway request. Uses the existing native TTL
 # policy; the marker contains no tokens, profile, email or Drive data.
 _TOMBSTONE_TTL = timedelta(days=1)
@@ -61,7 +60,7 @@ class RevocableFirestoreStore(FirestoreStore):
     @staticmethod
     def _denial_key(key):
         # Real grant keys start with their OAuth namespace, never this prefix.
-        return "sf-revoked-v1-" + hashlib.sha256(key.encode("utf-8")).hexdigest()
+        return denial_key(key)
 
     async def _live_snapshot(self, key):
         snapshot = await self._grant_ref(key).get()
@@ -232,7 +231,9 @@ class LocalRevocationGoogleProvider(GoogleProvider):
         ref = await self._connection_ref(token, "access")
         if ref is None or await self._grant_store.grant_version(self._grant_key(ref[1])) is None:
             return None
-        return validated
+        # Derived only from the verified downstream JWT/JTI, not tool input.
+        return validated.model_copy(update={"claims": {**(validated.claims or {}),
+            CONNECTION_CLAIM: self._grant_key(ref[1])}})
 
     async def load_refresh_token(self, client, refresh_token):
         token = await super().load_refresh_token(client, refresh_token)

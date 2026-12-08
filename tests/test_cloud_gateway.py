@@ -247,10 +247,12 @@ class CloudGatewayTests(unittest.TestCase):
             async with Client(server) as client:
                 for index, email in enumerate(("owner@example.com", "second@example.com", "third@example.com")):
                     subject = f"google-{index}"
+                    binding = "sf-oauth-v2-" + "a" * 64 + "__" + str(index) * 43
                     grant = AccessToken(
                         token=f"account-token-{index}", client_id=subject, scopes=[DRIVE_SCOPE],
                         expires_at=int(time.time()) + 3600,
-                        claims={"sub": subject, "email": email, "email_verified": True},
+                        claims={"sub": subject, "email": email, "email_verified": True,
+                                "scribeflow_connection_grant": binding},
                     )
                     with self.subTest(email=email), patch.dict(os.environ, {"SCRIBEFLOW_DRIVE_JOB_KEY": key}), \
                          patch("fastmcp.server.dependencies.get_access_token", return_value=grant), \
@@ -267,7 +269,10 @@ class CloudGatewayTests(unittest.TestCase):
                         launch.assert_called_once()
                         self.assertEqual(launch.call_args.kwargs["owner"], subject)
                         envelope = launch.call_args.kwargs["drive_envelope"]
-                        self.assertEqual(DriveCredential.open(envelope, file_id).access_token, grant.token)
+                        opened = DriveCredential.open(envelope, file_id)
+                        self.assertEqual(opened.access_token, grant.token)
+                        self.assertEqual(opened.connection_grant, binding)
+                        self.assertEqual(opened.owner, subject)
 
         asyncio.run(check())
 
@@ -287,7 +292,8 @@ class CloudGatewayTests(unittest.TestCase):
                     token="fake", client_id="owner-id",
                     scopes=["https://www.googleapis.com/auth/drive"],
                     expires_at=int(time.time()) + 3600,
-                    claims={"sub": "owner-id", "email": "owner@example.com", "email_verified": True},
+                    claims={"sub": "owner-id", "email": "owner@example.com", "email_verified": True,
+                            "scribeflow_connection_grant": "sf-oauth-v2-" + "b" * 64 + "__" + "x" * 43},
                 )
                 with patch.dict(os.environ, {"SCRIBEFLOW_DRIVE_JOB_KEY": key}), \
                      patch("fastmcp.server.dependencies.get_access_token", return_value=grant), \

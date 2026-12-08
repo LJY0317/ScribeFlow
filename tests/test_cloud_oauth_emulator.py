@@ -56,6 +56,34 @@ class FirestoreEmulatorTests(scenarios.LocalOAuthTests):
     async def raw_document(self, collection, key):
         return (await self.store._client.collection(collection).document(key).get()).to_dict()
 
+    async def test_worker_rest_checkpoint_matches_real_emulator_grant_layout(self):
+        import requests
+        from scribeflow.cloud_grant import GrantCheckpoint, ConnectionRevoked
+
+        first = self.auth._grant_key("a" * 43)
+        second = self.auth._grant_key("b" * 43)
+        for key in (first, second):
+            await self.store.put(key, {"encrypted": "synthetic-only"}, collection=UPSTREAM_COLLECTION, ttl=3600)
+        with requests.Session() as session:
+            # Replace the endpoint only inside this isolated emulator fixture.
+            # No credentials, public network or real project are involved.
+            def checkpoint(key):
+                check = GrantCheckpoint(self.project, session, key)
+                check.url = check.url.replace("https://firestore.googleapis.com", "http://" + os.environ["FIRESTORE_EMULATOR_HOST"])
+                return check
+            a, b = checkpoint(first), checkpoint(second)
+            await asyncio.to_thread(a)
+            await asyncio.to_thread(b)
+            fields = await asyncio.to_thread(a._read, a.key)
+            self.assertEqual(set(fields), {"delete_at"})
+            await self.store.revoke_grant(first)
+            with self.assertRaises(ConnectionRevoked):
+                await asyncio.to_thread(a)
+            await asyncio.to_thread(b)
+            await self.write_as_legacy(first, {"encrypted": "stale synthetic-only"})
+            with self.assertRaises(ConnectionRevoked):
+                await asyncio.to_thread(a)
+
     async def write_as_legacy(self, key, value):
         client = firestore.AsyncClient(project=self.project, database=DATABASE, credentials=AnonymousCredentials())
         self.addAsyncCleanup(self.close_transport, client)

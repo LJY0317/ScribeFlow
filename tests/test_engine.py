@@ -124,6 +124,24 @@ class LosslessAudioTests(unittest.TestCase):
             self.assertEqual(request["usage"]["input_token_details"], {"audio_tokens": 8, "text_tokens": 2})
             self.assertEqual(request["usage"]["total_tokens"], 13)
 
+    def test_revocation_between_chunks_stops_additional_paid_requests(self):
+        from unittest.mock import Mock
+        from scribeflow.cloud_grant import ConnectionRevoked
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = self.make_audio(root, ".m4a", duration=12)
+            captured = []
+            check = Mock(side_effect=[None, ConnectionRevoked("revoked")])
+            with patch("scribeflow.engine.detect_silence_cut", return_value=None), \
+                 patch("scribeflow.engine.get_api_key", return_value="test"), \
+                 patch("openai.OpenAI", return_value=self.fake_client(captured)):
+                with self.assertRaises(ConnectionRevoked):
+                    transcribe_file(source, root / "output", chunk_seconds=5, overlap_seconds=0, before_request=check)
+            self.assertEqual(len(captured), 1)
+            self.assertEqual(check.call_count, 2)
+            journal = json.loads((root / "output" / "attempts.json").read_text())
+            self.assertEqual(list(journal), ["0001"])
+
     def test_gemini_provider_preserves_original_bytes_and_uses_native_config(self):
         from google.genai import types
         from scribeflow.gemini_transcribe import MODEL
