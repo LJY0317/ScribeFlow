@@ -90,7 +90,7 @@ class PipelineTests(unittest.TestCase):
             audio.write_bytes(b"unchanged synthetic audio")
             with patch("scribeflow.pipeline.cache_root", return_value=root / "cache"), \
                  patch("scribeflow.pipeline.transcribe_file", side_effect=mocked_engine):
-                result = transcribe(str(audio), output_format="md")
+                result = transcribe(str(audio), output_format="md", source_drive_file_id="source_" + "a" * 25)
                 repeated = transcribe(str(audio), output_format="md")
             markdown = audio.with_suffix(".md")
             self.assertEqual(result["status"], "created")
@@ -106,6 +106,7 @@ class PipelineTests(unittest.TestCase):
             from scribeflow.provenance import transcript_run
             run = transcript_run(content)
             self.assertEqual(run["output_format"], "md")
+            self.assertEqual(run["source_drive_file_id"], "source_" + "a" * 25)
             # Legacy-style cache fixture has no paid-attempt journal.
             self.assertIsNone(run["api_request_count"])
             self.assertIsNone(run["fallback_count"])

@@ -70,6 +70,7 @@ class DriveTranscriptionTests(unittest.TestCase):
     def fake_engine(self, source, output_format, **kwargs):
         self.assertEqual(Path(source).read_bytes(), self.audio)
         self.assertEqual(kwargs["source_filename"], "sample.m4a")
+        self.assertEqual(kwargs["source_drive_file_id"], self.audio_id)
         self.assertFalse(kwargs["retain_chunks"])
         output = Path(source).with_suffix("." + output_format)
         output.write_bytes(self.new_text)
@@ -210,6 +211,25 @@ class DriveTranscriptionTests(unittest.TestCase):
         self.assertEqual(self.run_drive(replace_existing=True)["status"], "replaced")
         self.update_transcript.assert_called_once()
         self.create_transcript.assert_not_called()
+
+    def test_renamed_moved_same_model_is_reused_without_inference_or_edit(self):
+        moved = dict(self.target, title="renamed.txt", parentId="different-folder", fileSize=str(len(self.new_text)))
+        self.find_transcripts_by_name.return_value = [moved]
+        self.read_transcript.return_value = self.new_text
+        result = self.run_drive()
+        self.assertEqual(result["status"], "skipped_existing")
+        self.assertEqual(result["transcript_parent_id"], "different-folder")
+        self.transcribe.assert_not_called()
+        self.update_transcript.assert_not_called()
+        self.create_transcript.assert_not_called()
+
+    def test_moved_different_model_is_not_mistaken_for_requested_variant(self):
+        self.find_transcripts_by_name.return_value = [dict(self.target, title="renamed.txt")]
+        self.read_transcript.return_value = stamp_transcript("Gemini speech", self.sha,
+            replace(self.metadata, provider="Google", model_id="gemini-3.5-transcribe")).encode()
+        self.assertEqual(self.run_drive()["status"], "created")
+        self.transcribe.assert_called_once()
+        self.update_transcript.assert_not_called()
 
     def test_explicit_replacement_works_without_accessible_source_parent(self):
         self.source.pop("parentId")

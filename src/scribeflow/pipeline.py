@@ -213,7 +213,7 @@ def assemble_transcript(
 
 
 def collect_run_metadata(job_dir: Path, manifest: dict, *, output_format: str,
-                         elapsed_seconds: float) -> dict:
+                         elapsed_seconds: float, source_drive_file_id: str | None = None) -> dict:
     """Summarize the existing immutable plan and paid-attempt journal.
 
     Older cached results can lack a request journal or provider observations.
@@ -262,6 +262,8 @@ def collect_run_metadata(job_dir: Path, manifest: dict, *, output_format: str,
     }
     if revision := build_revision():
         run["build_revision"] = revision
+    if source_drive_file_id:
+        run["source_drive_file_id"] = source_drive_file_id
     execution = os.environ.get("CLOUD_RUN_EXECUTION", "")
     if re.fullmatch(r"[a-z][a-z0-9-]{0,100}", execution):
         run["cloud_run_execution"] = execution
@@ -281,6 +283,7 @@ def transcribe(
     transcript_file_id: str | None = None,
     output_format: str = "txt",
     source_filename: str | None = None,
+    source_drive_file_id: str | None = None,
     retain_chunks: bool = True,
     model: str | None = None,
     detail: str = "plain",
@@ -334,6 +337,7 @@ def transcribe(
             chunk_seconds=chunk_seconds, overlap_seconds=overlap_seconds,
             keep_failed=keep_failed, model=model, replace_existing=replace_existing,
             source_filename=source_filename, retain_chunks=retain_chunks,
+            **({"source_drive_file_id": source_drive_file_id} if source_drive_file_id else {}),
             alternate_transcript=alternate,
             **({"detail": detail} if detail != "plain" else {}),
         )
@@ -345,6 +349,7 @@ def _transcribe_locked(
     keep_failed: bool, model: str, replace_existing: bool,
     source_filename: str | None = None, retain_chunks: bool = True,
     alternate_transcript: str | None = None, detail: str = "plain",
+    source_drive_file_id: str | None = None,
 ) -> dict:
     """Select one local output while holding the destination lock."""
     local_source = Path(paths.source).resolve(strict=True)
@@ -438,6 +443,7 @@ def _transcribe_locked(
                         job_dir, manifest,
                         output_format=Path(paths.transcript).suffix.lower()[1:],
                         elapsed_seconds=time.monotonic() - started,
+                        source_drive_file_id=source_drive_file_id,
                     ),
                 ),
             )

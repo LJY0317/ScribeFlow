@@ -162,8 +162,8 @@ class DriveMCP:
             raise DriveMCPError("Missing metadata file ID")
         return result
 
-    def search_page(self, query: str, page_token: str = "") -> dict:
-        args = {"query": query, "pageSize": 100, "excludeContentSnippets": True}
+    def search_page(self, query: str, page_token: str = "", *, page_size: int = 100) -> dict:
+        args = {"query": query, "pageSize": page_size, "excludeContentSnippets": True}
         if page_token:
             args["pageToken"] = page_token
         result = self.call("search_files", args)

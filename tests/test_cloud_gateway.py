@@ -119,7 +119,10 @@ class CloudGatewayTests(unittest.TestCase):
         tools = {tool.name: tool for tool in asyncio.run(server.list_tools())}
         self.assertEqual(set(tools), {"get_profile", "get_google_profile_photo", "search_drive_files",
                                     "list_google_shared_drives", "check_drive_file", "transcribe_audio",
-                                    "retranscribe_audio", "get_transcription_status", "publish_transcription"})
+                                    "retranscribe_audio", "get_transcription_status", "publish_transcription",
+                                    "list_transcriptions", "get_transcription_history"})
+        self.assertTrue(tools["list_transcriptions"].annotations.read_only_hint)
+        self.assertTrue(tools["get_transcription_history"].annotations.read_only_hint)
         self.assertEqual(tools["get_profile"].meta["openai/profile"], True)
         self.assertTrue(tools["transcribe_audio"].annotations.destructive_hint)
         self.assertTrue(tools["retranscribe_audio"].annotations.destructive_hint)
@@ -202,6 +205,25 @@ class CloudGatewayTests(unittest.TestCase):
                     self.assertEqual(json.loads(profile.content[0].text), profile.structured_content)
                     self.assertEqual(photo.structured_content, {"picture": claims["picture"]})
 
+        asyncio.run(check())
+
+    def test_history_uses_only_the_selected_accounts_drive_grant(self):
+        from fastmcp import Client
+        from fastmcp.server.auth import AccessToken
+        from scribeflow.linked_drive import DRIVE_SCOPE
+
+        server = self.server(SCRIBEFLOW_GOOGLE_ADDITIONAL_EMAILS="second@example.com")
+        async def check():
+            async with Client(server) as client:
+                for index, email in enumerate(("owner@example.com", "second@example.com")):
+                    grant = AccessToken(token=f"test-{index}", client_id=f"client-{index}", scopes=[DRIVE_SCOPE],
+                                        claims={"sub": f"google-{index}", "email": email, "email_verified": True})
+                    with patch("fastmcp.server.dependencies.get_access_token", return_value=grant), \
+                         patch("scribeflow.cloud_gateway.DriveMCP") as drive, \
+                         patch("scribeflow.cloud_gateway.list_drive_transcriptions", return_value={"transcriptions": []}):
+                        result = await client.call_tool("list_transcriptions", {"scope": "owned"})
+                        self.assertEqual(result.structured_content["connected_google_account"], email)
+                        self.assertEqual(drive.call_args.args[0].access_token, grant.token)
         asyncio.run(check())
 
     def test_transcribe_uses_the_selected_accounts_drive_grant(self):

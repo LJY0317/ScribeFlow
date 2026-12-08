@@ -17,6 +17,7 @@ from .cloud_run import _FILE_ID, CloudRunJobs, CloudRunTarget, normalize_transcr
 from .cloud_transfer import configured_native_profiles
 from .cloud_publication import CloudPublicationStore, approval_prompt, approval_reply, resume_publication
 from .drive_mcp import DriveApprovalChallenge, DriveMCP, PROTOCOL_VERSION
+from .drive_history import list_transcriptions as list_drive_transcriptions
 from mcp.types import InputRequiredResult
 from .engine import SUPPORTED_AUDIO_SUFFIXES
 from .linked_drive import (
@@ -257,6 +258,53 @@ def create_server():
             result["download_blocker"] = "native_profile_required"
         return result
 
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    async def list_transcriptions(page_token: str = "", scope: Literal["accessible", "owned"] = "accessible",
+                                  scan_all: bool = False) -> dict:
+        """List currently accessible ScribeFlow TXT/MD files, including moved, shared and folderless files.
+
+        Each page checks real footers, not just file names; no inference or write.
+        Scope 'owned' limits results to files owned by this Google account, not
+        necessarily transcribed by it. The default indexed search may omit files.
+        If necessary, use scan_all=true to inspect text-file pages independently
+        of the index. Continue with the returned token and the same options,
+        even if a page is empty. Deleted/inaccessible files are not history.
+        """
+        token = _require_owner(emails)
+        drive = DriveMCP(DriveCredential.from_connection(token))
+        result = await asyncio.to_thread(list_drive_transcriptions, drive, page_token=page_token,
+                                         scope=scope, scan_all=scan_all)
+        return {**result, "connected_google_account": token.claims["email"]}
+
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    async def get_transcription_history(file_id: str = "", source_sha256: str = "", page_token: str = "",
+                                        scope: Literal["accessible", "owned"] = "accessible",
+                                        scan_all: bool = False) -> dict:
+        """Find accessible transcript variants by recorded audio Drive ID or exact source SHA-256.
+
+        Supply a recording file ID, a known source SHA-256, or both. The ID is
+        checked using the selected Google grant. Older footers lack the ID and
+        can only be linked using their source hash. This does not download or
+        transcribe the recording, prove that its bytes are unchanged, or prove
+        absence of earlier work. Continue with the same options and next token.
+        """
+        token = _require_owner(emails)
+        if not file_id and not source_sha256:
+            raise ValueError("Supply a source file ID or SHA-256")
+        drive = DriveMCP(DriveCredential.from_connection(token))
+        if file_id:
+            if not _FILE_ID.fullmatch(file_id):
+                raise ValueError("Invalid source Drive file ID")
+            record = await asyncio.to_thread(drive.metadata, file_id)
+            if record.get("trashed") or os.path.splitext(record.get("title", ""))[1].lower() not in SUPPORTED_AUDIO_SUFFIXES:
+                raise ValueError("Select a supported non-trashed recording")
+        result = await asyncio.to_thread(list_drive_transcriptions, drive, page_token=page_token,
+                                         scope=scope, scan_all=scan_all, source_file_id=file_id,
+                                         source_sha256=source_sha256)
+        return {**result, "connected_google_account": token.claims["email"],
+                "source_file_id": file_id or None, "source_sha256_filter": source_sha256 or None,
+                "legacy_id_lookup_limited": bool(file_id and not source_sha256)}
+
     async def start(file_id, keywords, prompt, retry, language, *, replace_existing=False, transcript_file_id="", output_format="txt", model="", detail="plain"):
         token = _require_owner(emails)
         options = {}
@@ -302,6 +350,8 @@ def create_server():
             "A supported upgrade re-transcribes and updates the existing file in its original format and location, "
             "preserving its ID. Missing or changed body checksums require explicit retranscribe_audio; "
             "unknown models and source mismatches are not overwritten by ordinary transcription. "
+            "If no adjacent match exists, search current Drive access by expected names and indexed source SHA-256; "
+            "reuse compatible moved results without editing them. Search indexing can omit renamed files. "
             "Concurrent requests for the same audio reuse the active job; later requests recheck current Drive/model state. "
             "Explicit retry=True is required to repeat a failed job or stale submission. "
             "If the result requires publication recovery, do not submit another transcription; use publish_transcription. "

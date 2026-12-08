@@ -1,0 +1,106 @@
+"""Read current, accessible Drive transcripts; no persistent history store."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from .drive_mcp import DriveApprovalRequired, DriveMCPError, quote_query
+from .provenance import source_fingerprint, transcript_detail, transcript_model, transcript_run
+
+
+TEXT_QUERY = "trashed = false and (mimeType = 'text/plain' or mimeType = 'text/markdown')"
+_SHA = re.compile(r"[0-9a-f]{64}")
+_ID = re.compile(r"[A-Za-z0-9_-]{10,}")
+
+
+def read_candidate(drive, record: dict) -> tuple[bytes, str | None] | None:
+    if (record.get("trashed") or record.get("mimeType") not in {"text/plain", "text/markdown"}
+            or Path(record.get("title", "")).suffix.lower() not in {".txt", ".md"}):
+        return None
+    data = drive.read_blob(record)
+    try:
+        return data, source_fingerprint(data.decode("utf-8-sig"))
+    except UnicodeError:
+        return None
+
+
+def find_moved_matches(drive, names: tuple[str, ...], sha: str, *, exclude=()) -> list[tuple[dict, bytes]]:
+    """Exact names survive moves; indexed SHA can also find renamed results.
+
+    Search hits are only candidates: the last-line digest must match. The
+    provider's full-text index may lag or omit a file; this is not a global
+    guarantee against duplicate billing. Never treat a failed read as absence.
+    """
+    if not _SHA.fullmatch(sha):
+        raise ValueError("Invalid source SHA-256")
+    terms = ["title = " + quote_query(name) for name in names]
+    terms.append("fullText contains " + quote_query(sha))
+    matches = []
+    for record in drive.search(TEXT_QUERY + " and (" + " or ".join(terms) + ")"):
+        if record["id"] in exclude:
+            continue
+        candidate = read_candidate(drive, record)
+        if candidate and candidate[1] == sha:
+            matches.append((record, candidate[0]))
+    return matches
+
+
+def list_transcriptions(drive, *, page_token: str = "", scope: str = "accessible",
+                        scan_all: bool = False, source_file_id: str = "",
+                        source_sha256: str = "") -> dict:
+    """One bounded page of candidates, verified against the existing footer.
+
+    No transcript body, hint text, or provider response is returned. In the
+    explicit full scan, an empty verified page can still have a next token.
+    """
+    if scope not in {"accessible", "owned"}:
+        raise ValueError("Scope must be accessible or owned")
+    if source_file_id and not _ID.fullmatch(source_file_id):
+        raise ValueError("Invalid source Drive file ID")
+    if source_sha256 and not _SHA.fullmatch(source_sha256):
+        raise ValueError("Invalid source SHA-256")
+    query = TEXT_QUERY
+    if scope == "owned":
+        query += " and owner = 'me'"
+    if not scan_all:
+        terms = [source_file_id, source_sha256] if source_file_id or source_sha256 else ["ScribeFlow"]
+        query += " and (" + " or ".join("fullText contains " + quote_query(t) for t in terms if t) + ")"
+    page = drive.search_page(query, page_token, page_size=20)
+    items, seen = [], set()
+    unreadable = 0
+    for record in page.get("files", []):
+        file_id = record["id"]
+        if file_id in seen:
+            continue
+        seen.add(file_id)
+        try:
+            candidate = read_candidate(drive, record)
+        except DriveApprovalRequired:
+            raise
+        except DriveMCPError:
+            unreadable += 1
+            continue
+        if not candidate or not candidate[1]:
+            continue
+        data, sha = candidate
+        text = data.decode("utf-8-sig")
+        run = transcript_run(text) or {}
+        recorded_id = run.get("source_drive_file_id")
+        recorded_id = recorded_id if isinstance(recorded_id, str) and _ID.fullmatch(recorded_id) else None
+        if source_file_id or source_sha256:
+            if not ((source_file_id and recorded_id == source_file_id)
+                    or (source_sha256 and sha == source_sha256)):
+                continue
+        items.append({"transcript_file_id": file_id, "name": record.get("title"),
+                      "url": f"https://drive.google.com/file/d/{file_id}/view",
+                      "parent_id": record.get("parentId"), "owner": record.get("owner"),
+                      "shared_with_me": record.get("sharedWithMe"),
+                      "source_drive_file_id": recorded_id, "source_sha256": sha,
+                      "model": transcript_model(text), "detail": transcript_detail(text)})
+    return {"transcriptions": items, "scope": scope, "search_mode": "all_text" if scan_all else "indexed",
+            "next_page_token": page.get("nextPageToken") or None,
+            "incomplete_search": bool(page.get("incompleteSearch")),
+            "unreadable_candidates": unreadable, "candidates_checked": len(seen),
+            "history_basis": "currently_accessible_verified_footer",
+            "absence_proven": False}

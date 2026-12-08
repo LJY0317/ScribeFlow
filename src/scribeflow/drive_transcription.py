@@ -8,11 +8,12 @@ from pathlib import Path
 
 from .cloud_run import normalize_output_format, normalize_transcription_detail, transcription_variant
 from .drive_mcp import DriveMCP, quote_query
+from .drive_history import find_moved_matches, read_candidate as _read_candidate
 from .engine import SUPPORTED_AUDIO_SUFFIXES, configured_model
 from .gemini_transcribe import MODEL as GEMINI_MODEL
 from .linked_drive import can_add_to_folder
 from .pipeline import transcribe
-from .provenance import can_upgrade_transcript, source_fingerprint, transcript_model, transcript_detail
+from .provenance import can_upgrade_transcript, model_upgrade_recommended, source_fingerprint, transcript_model, transcript_detail
 
 
 class DriveTranscriptionError(ValueError):
@@ -29,18 +30,6 @@ def _output(record: dict, status: str, model: str | None = None) -> dict:
             "transcript_file_id": file_id, "url": f"https://drive.google.com/file/d/{file_id}/view",
             "model": model, "transcript_name": record["title"],
             "transcript_parent_id": record.get("parentId")}
-
-
-def _read_candidate(drive: DriveMCP, record: dict) -> tuple[bytes, str | None] | None:
-    if (record.get("trashed") or record.get("mimeType") not in {"text/plain", "text/markdown"}
-            or Path(record["title"]).suffix.lower() not in {".txt", ".md"}):
-        return None
-    # Network/approval failures are not evidence that a file does not match.
-    data = drive.read_blob(record)
-    try:
-        return data, source_fingerprint(data.decode("utf-8-sig"))
-    except UnicodeError:
-        return None
 
 
 def _matching(drive: DriveMCP, records: list[dict], source_sha: str) -> list[tuple[dict, bytes]]:
@@ -257,6 +246,27 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
                 output_format = Path(record["title"]).suffix.lower()[1:]
             elif any(record["title"] == desired for record in siblings):
                 raise DriveTranscriptionError("destination_conflict", "The requested filename already exists but does not match the recording.")
+            elif not output_name:
+                moved = find_moved_matches(drive, names, source_sha,
+                                           exclude={record["id"] for record in siblings})
+                # A different provider or detail is a distinct requested variant.
+                # Legacy SHA-only plain results with the expected name retain
+                # the ordinary OpenAI reuse policy. Never auto-edit moved files.
+                compatible = []
+                for record, data in moved:
+                    text = data.decode("utf-8-sig")
+                    old_model = (transcript_model(text) or {}).get("model_id")
+                    if (transcript_detail(text) == detail and
+                            (old_model == model or (model != GEMINI_MODEL and
+                             (model_upgrade_recommended(transcript_model(text), model) or
+                              (old_model is None and record["title"] in names))))):
+                        compatible.append((record, data))
+                preferred = [match for match in compatible if match[0]["title"] == desired]
+                moved_match = _one(preferred or compatible)
+                if moved_match:
+                    record, data = moved_match
+                    return {**_output(record, "skipped_existing", (transcript_model(data.decode("utf-8-sig")) or {}).get("model_id")),
+                            "source_parent_id": source.get("parentId")}
 
     parent_id = source.get("parentId")
     if selected:
@@ -268,6 +278,7 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
     if before_inference is not None:
         before_inference(output_format)
     result = transcribe(str(audio), output_format=output_format, source_filename=name,
+                        source_drive_file_id=file_id,
                         retain_chunks=False,
                         **({"model": model} if model != configured_model() else {}),
                         **({"detail": detail} if detail != "plain" else {}), **hints)
