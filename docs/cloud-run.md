@@ -27,17 +27,24 @@ cd ~/ScribeFlow
 
 로컬 CLI도 동일한 Drive 전사 코드를 사용하며, 음성은 공식 Workspace CLI로 다운로드합니다. 직접 REST 및 rclone fallback은 없습니다. [README의 연결 방법](../README.md)을 참고하세요.
 
-**전환 검증 상태:** 로컬 OAuth 및 실제 MCP 파일 조회·검색·작은 파일 다운로드·MD 생성과 조건부 갱신을 검증했습니다. 공식 MCP 서버는 10 MB 초과 다운로드를 거부합니다. 로컬 공통 전사 코드에서는 공식 Workspace CLI로 68,470,744바이트 다운로드를 검증했습니다. 원격에서는 안전한 CLI 인증 및 사용자 승인·재개를 검증하기 전에는 기존 운영 버전을 교체하지 않습니다. 원격 후보에는 전사 전 작업 기록, 암호화된 전사문 임시 보관, 승인 후 저장 재개 및 불확실한 쓰기의 읽기 전용 대조를 구현했습니다. 호스트의 실제 사용자 승인 지원과 실서비스 재개는 아직 검증하지 않았으며, 원격 다운로드의 안전한 인증과 함께 검증 후 배포합니다.
+**전환 검증 상태:** 로컬 OAuth 및 실제 MCP 파일 조회·검색·작은 파일 다운로드·MD 생성과 조건부 갱신을 검증했습니다. 공식 MCP는 10 MB 초과 다운로드를 거부합니다. 로컬 공통 전사 코드와 독립적인 원격 시험 Job에서 공식 Workspace CLI로 68,470,744바이트의 음성 다운로드를 검증했습니다. 원격 Worker에도 같은 전송 코드를 연결했지만, 실제 호스트의 승인·전사·저장·복구 및 연결 해제 검증이 완료될 때까지 운영 배포는 교체하지 않습니다.
 
 ### 원격 대용량 전송 후보 (운영 미활성)
 
-원격 후보는 공식 gwscli의 외부 단기 토큰 인증 기능을 활용합니다. 새로운 장기 CLI 로그인이나 refresh token 저장소는 만들지 않습니다. 검토·승인된 전용 Linux x86_64, 비루트, 단일 컨테이너, 단일 태스크, 재시도 0회의 Job에서만 활성화를 검토합니다. 환경변수 검사는 안전한 운영 설정을 보조할 뿐 격리 자체를 보증하지 않습니다. 토큰은 동일 Job의 프로세스 인수에 존재하므로 내부 프로세스 목록에 노출될 위험은 남습니다. 이 OAuth 토큰은 실제 Drive 범위 자체가 읽기 전용으로 축소된 것이 아닙니다. 코드가 명령과 파일 ID를 제한하더라도 유출된 토큰의 Google 권한까지 줄어들지는 않습니다. 해당 위험을 승인 및 실환경 검증하기 전에는 Gateway와 Worker 모두의 SCRIBEFLOW_REMOTE_TRANSFER 설정을 비워 둡니다.
+원격 Worker는 공식 gwscli의 별도로 승인한 네이티브 프로필을 사용합니다. Google OAuth 토큰을 CLI 명령 인수나 환경변수에 직접 전달하지 않습니다. Google 공식 MCP는 연결된 계정으로 파일 조회와 전사문 쓰기를 담당하고, CLI는 원본 다운로드에만 사용합니다. 두 인증에서 My Drive 루트 ID와 소유자가 정확히 일치하는 경우에만 전송하며, 원본 ID·ETag·크기를 전후로 확인합니다. **현재 후보는 한 개의 전용 계정 프로필을 공유하는 구성**입니다. 다른 계정의 대용량 전송에는 각각의 별도 네이티브 프로필 설계·검증이 필요합니다.
 
-후보는 기존 2 GiB 메모리를 유지하며 256 MiB 고정 원본 상한을 제거했습니다. Cloud Run의 인스턴스 전용 암호화 임시 디스크를 /scratch에 마운트하고 Worker에 SCRIBEFLOW_SCRATCH_DIR=/scratch를 설정하는 구성입니다. 실제 ext4 마운트와 여유 공간을 확인하고 원본 크기의 두 배와 128 MiB 여유분이 확보되지 않으면 유료 전사 전에 중단합니다. 원본·분할 검증 파일·캐시는 같은 비공개 작업 폴더에 두고 작업 종료 시 제거합니다. 기존 미국 중부 리전에서 10 GiB 디스크, 512 MiB 메모리로 768 MiB 합성 데이터 쓰기·읽기·SHA-256 검증을 완료했습니다. 이 시험은 실제 CLI 인증·음성 다운로드 검증과는 별개입니다. [Cloud Run 임시 디스크 공식 문서](https://docs.cloud.google.com/run/docs/configuring/jobs/ephemeral-disk) 공식 Linux 바이너리를 작업 전용 임시 경로에서 받아 검토한 크기 및 SHA-256을 확인한 뒤 실행합니다. 공개 이미지에는 Google 바이너리를 재배포하지 않습니다. 다운로드 URL은 가변 릴리스이므로 Google이 버전을 갱신하면 체크섬 불일치로 작업이 중단됩니다. 실제 운영 전 공식 버전 고정 배포 경로나 재배포 조건을 확인해 유지보수 방식을 결정해야 합니다. GitHub Actions의 수동 빌드에서 인증 없이 바이너리와 명령 인터페이스를 검증할 수 있습니다. 이 시험은 실제 OAuth 대용량 다운로드나 승인 재개를 보증하지 않습니다.
+운영 전 실제 전용 Linux x86_64, 비루트, 단일 컨테이너, 단일 태스크, 재시도 0회, 2700초 Job에서 다음 구성을 검증합니다.
 
-운영 전 필수 확인: 새 Remote OAuth의 회전된 비밀값과 신규 사용자 동의, staging 서비스·Job 격리 및 접근 권한, 실제 공식 CLI 다운로드의 크기·ETag·SHA-256 검증, Google 승인 전달·전사문 복구, 데이터 연결 해제 시 임시 기록 처리, 비용 및 기존 서비스 회귀 검증. 실패 시 기존 운영 버전 유지. rclone/직접 Drive REST를 자동으로 재도입하지 않습니다.
+- Gateway와 Worker의 SCRIBEFLOW_REMOTE_TRANSFER=official-cli, Worker의 SCRIBEFLOW_SCRATCH_DIR=/scratch 및 SCRIBEFLOW_GWSCLI_HOME=/profile/native-profile. 운영 전에는 활성화하지 않습니다.
+- 전용 비공개 Cloud Storage 버킷을 /profile에 읽기·쓰기로 마운트합니다. 균일한 버킷 수준 접근, 공개 접근 차단, Worker 계정에 해당 버킷만 객체 사용자 권한을 부여합니다. FUSE 마운트 옵션은 uid=999;gid=999;file-mode=600;dir-mode=700;metadata-cache-ttl-secs=0으로 설정합니다. UID/GID는 실제 이미지의 실행 계정과 대조합니다. 오디오나 전사문은 이 버킷에 저장하지 않습니다.
+- [공식 Cloud Run SSH](https://docs.cloud.google.com/run/docs/ssh) 및 [Workspace CLI](https://developers.google.com/workspace/guides/workspace-cli)로 사용자가 직접 동일한 전용 프로필에 로그인합니다. Desktop OAuth 설정은 Secret Manager로 연결하고, 로그인 중에만 별도의 비공개 부트스트랩 서비스를 사용합니다. Worker에서 auth setup/login을 자동 수행하지 않습니다. FUSE는 분산 잠금을 제공하지 않으므로 수동 로그인은 Worker 실행을 모두 중단한 상태에서만 수행합니다.
+- Worker는 기존 Firestore 작업 예약 컬렉션의 고정 프로필 예약을 원자적으로 획득합니다. 프로필 사용이 끝나면 정확한 예약 버전만 해제합니다. 다른 실행이 사용 중이면 유료 전사 전에 중단하며, 이전 실행의 종료가 Cloud Run API에서 확인된 경우에만 경쟁 없이 예약을 회수합니다. 기존 DB 범위 권한과 해당 프로필을 공유하는 Job의 실행 조회 권한(run.executions.get)이 필요합니다. 확인 불가능한 이전 실행의 예약은 임의로 지우지 않습니다.
+- [Cloud Run 임시 디스크](https://docs.cloud.google.com/run/docs/configuring/jobs/ephemeral-disk)를 /scratch에 마운트합니다. 2 GiB 메모리를 유지하며, 고정 256 MiB 원본 상한 대신 실제 ext4 디스크에서 원본 크기의 두 배와 128 MiB 여유분을 확인합니다. 10 GiB 디스크·512 MiB 메모리 환경에서 768 MiB 합성 데이터 쓰기·읽기 및 SHA-256 검증을 완료했습니다. 원본·분할 파일·캐시는 비공개 작업 디렉터리에서 종료 시 제거합니다.
+- 공식 Linux CLI는 작업 전용 임시 경로에 내려받고 검토된 크기와 SHA-256을 검증한 후 실행합니다. 공개 이미지에는 Google 바이너리를 재배포하지 않습니다. 가변 공식 URL의 릴리스가 바뀌면 검증 실패로 중단합니다. 안정적인 업데이트 정책 및 공식 버전 고정 배포 경로는 운영 전 확인할 사항입니다.
 
-실사용 전송 검증은 별도의 임시 Gateway와 `scribeflow-transfer-probe` Job에서만 수행합니다. 양쪽의 `SCRIBEFLOW_PROBE_ONLY=true` 및 `SCRIBEFLOW_REMOTE_TRANSFER=official-cli` 설정이 필요합니다. 시험 Gateway는 한 계정의 `drive.readonly` 권한만 받고 OAuth 기록은 프로세스 메모리에만 유지합니다(재시작 시 재연결 필요). 시험 Job에 OpenAI 키를 연결하면 실행을 거부하며, 전사·저장 도구를 노출하지 않습니다. 기존 Job 영수증 컬렉션의 TTL을 재사용하되 시험 예약 키는 운영과 구분합니다. 시험 종료 후 임시 클라우드 자원과 시험 영수증을 정리합니다. 검증용 CI 브랜치의 수동 실행에서만 `publish_candidate`를 선택해 테스트 통과 이미지의 SHA 태그를 게시할 수 있으며, 이는 운영 배포를 실행하지 않습니다.
+운영 전 필수 확인: 실제 Worker의 MCP 및 CLI 계정 일치·대용량 다운로드, 인증 갱신, Google 승인 전달 및 실제 전사문 저장·복구, 사용자 연결 해제 시 프로필·임시 기록 삭제, 비용 및 기존 서비스 회귀 검증, 운영 전환 및 롤백. 실패 시 기존 운영 버전을 유지하며 rclone/직접 Drive REST로 자동 복귀하지 않습니다.
+
+실사용 전송 검증은 별도 임시 Gateway와 scribeflow-transfer-probe Job을 사용합니다. 양쪽의 SCRIBEFLOW_PROBE_ONLY=true 및 SCRIBEFLOW_REMOTE_TRANSFER=official-cli 설정이 필요합니다. 시험 Gateway는 한 계정의 drive.readonly 권한만 받고 OAuth 기록을 메모리에 유지합니다. 시험 Job에는 OpenAI 키를 연결하지 않고 전사·저장 도구를 노출하지 않습니다. 시험 종료 후 임시 자원 및 시험 영수증을 정리합니다. 검증용 CI 브랜치의 수동 실행에서만 publish_candidate를 선택할 수 있으며 운영 배포는 실행하지 않습니다.
 
 ## 3. OpenAI API 키 등록
 

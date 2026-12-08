@@ -24,8 +24,12 @@ def main() -> None:
                                      env=env, stdin=subprocess.DEVNULL, capture_output=True,
                                      check=True, timeout=20)
         output = help_result.stdout.decode("utf-8") + help_result.stderr.decode("utf-8")
-        if not all(flag in output for flag in ("--fileId", "--destinationPath", "--oauth_token")):
+        if not all(flag in output for flag in ("--fileId", "--destinationPath")):
             raise RuntimeError("The official CLI download interface changed")
+        auth_help = subprocess.run([str(cli), "auth", "--help"], env=env, stdin=subprocess.DEVNULL,
+                                   capture_output=True, check=True, timeout=20)
+        if not all(word in auth_help.stdout.decode("utf-8") for word in ("login", "status", "setup")):
+            raise RuntimeError("The official CLI native authorization interface changed")
         print("Reviewed official CLI artifact and command interface verified; no OAuth or model calls.")
 
 

@@ -1,24 +1,30 @@
-"""Opt-in candidate for official CLI audio transfer in an isolated Cloud Run Job.
+"""Official CLI audio transfer with a separately authorized native profile.
 
-Google documents external short-lived OAuth authentication via --oauth_token.
-That flag necessarily exposes the token to the process's own OS process list.
-Only enable after reviewing the dedicated single-container Job and validating
-the real credential flow. Never call this adapter from an AI host or shell.
+Only the bound source is downloaded, using the same account/version checks as
+local transfer. Native profile updates are serialized across Cloud Run Jobs.
 The public ScribeFlow image does not redistribute Google's executable.
 """
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
+import logging
 import os
 import platform
+import re
 import sys
 import time
 import urllib.request
 from pathlib import Path
 
+from .cloud_dedup import FirestoreJobClaims
 from .cloud_storage import check_source_capacity
 from .drive_transfer import DriveTransferError, LocalWorkspaceTransfer
+
+logger = logging.getLogger(__name__)
+PROFILE_CLAIM = "workspace_cli_profile"
+_EXECUTION = re.compile(r"projects/[a-z][a-z0-9-]{2,62}/locations/[a-z]+-[a-z]+[0-9]+/jobs/[a-z][a-z0-9-]{2,62}/executions/[a-z][a-z0-9-]{2,127}")
 
 CLI_URL = "https://dl.google.com/workspace-cli/linux/gwscli"
 CLI_SIZE = 11_673_751
@@ -64,21 +70,88 @@ def _install_cli(path: Path) -> None:
         raise DriveTransferError("Official CLI installation failed") from None
 
 
+def _execution_resource() -> str:
+    resource = (
+        f"projects/{os.environ.get('GOOGLE_CLOUD_PROJECT', '')}"
+        f"/locations/{os.environ.get('SCRIBEFLOW_REGION', '')}"
+        f"/jobs/{os.environ.get('CLOUD_RUN_JOB', '')}"
+        f"/executions/{os.environ.get('CLOUD_RUN_EXECUTION', '')}"
+    )
+    if not _EXECUTION.fullmatch(resource):
+        raise DriveTransferError("Missing native CLI execution identity")
+    return resource
+
+
+def _completed_execution(session, execution: str, project: str) -> bool:
+    if not _EXECUTION.fullmatch(execution) or not execution.startswith(f"projects/{project}/"):
+        return False
+    # A missing response, inaccessible execution, or a mere elapsed time is
+    # not evidence that another process has stopped using the native profile.
+    response = session.request("GET", "https://run.googleapis.com/v2/" + execution, timeout=20)
+    if response.status_code != 200:
+        return False
+    result = response.json()
+    return result.get("name") == execution and bool(result.get("completionTime"))
+
+
+@contextmanager
+def _profile_claim(claims, session, execution: str, project: str):
+    """Use Firestore CAS; reclaim only a demonstrably terminal execution."""
+    now = int(time.time())
+    claim = claims.create(PROFILE_CLAIM, now, owner=execution)
+    if claim is None:
+        previous = claims.read(PROFILE_CLAIM)
+        if previous:
+            holder = previous.get("fields", {}).get("owner", {}).get("stringValue", "")
+            if holder != execution and _completed_execution(session, holder, project):
+                claim = claims.reset(PROFILE_CLAIM, previous, now, owner=execution)
+    if claim is None:
+        raise DriveTransferError("Native Workspace CLI profile is busy; retry after the other transfer finishes")
+    try:
+        yield
+    finally:
+        try:
+            claims.delete(PROFILE_CLAIM, claim)
+        except Exception as exc:
+            # Do not lose a verified transfer or obscure its original error.
+            # The next execution can reclaim the exact lock after this Job ends.
+            logger.warning("Native CLI profile claim release unavailable (%s)", type(exc).__name__)
+
+
+@contextmanager
+def _lock_native_profile():
+    from google.auth import default
+    from google.auth.transport.requests import AuthorizedSession
+
+    execution = _execution_resource()
+    project = os.environ["GOOGLE_CLOUD_PROJECT"]
+    credentials, _ = default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    with AuthorizedSession(credentials) as session:
+        with _profile_claim(FirestoreJobClaims(project, session), session, execution, project):
+            yield
+
+
 class CloudWorkspaceTransfer(LocalWorkspaceTransfer):
     def __init__(self, credential, file_id: str, private: Path):
         _require_isolated_job()
         self.credential = credential
         self.file_id = file_id
-        private = private.resolve()
-        profile = private / "workspace-cli"
-        profile.mkdir(mode=0o700)
-        super().__init__(profile / "gwscli", profile)
-        self.private = private
+        self.private = private.resolve()
+        configured = os.environ.get("SCRIBEFLOW_GWSCLI_HOME", "")
+        profile = Path(configured)
+        if not configured or not profile.is_absolute() or not profile.is_dir():
+            raise DriveTransferError("Configure the existing private native Workspace CLI profile mount")
+        profile = profile.resolve()
+        if profile.is_relative_to(self.private) or self.private.is_relative_to(profile):
+            raise DriveTransferError("Native CLI profile must be separate from the job workspace")
+        cli_dir = self.private / "workspace-cli"
+        cli_dir.mkdir(mode=0o700)
+        super().__init__(cli_dir / "gwscli", profile)
         self._installed = False
 
     def _command(self, args: tuple[str, ...]) -> list[str]:
-        # Never accept a caller-supplied command, token, destination or scope.
         # Only the bound source and the read-only root identity check are used.
+        # The CLI handles its own native authorization and refresh internally.
         if args[:2] == ("drive", "get_file_metadata"):
             allowed = args in (("drive", "get_file_metadata", "--fileId=root", "--excludeContentSnippets"),
                                ("drive", "get_file_metadata", "--fileId=" + self.file_id, "--excludeContentSnippets"))
@@ -90,11 +163,7 @@ class CloudWorkspaceTransfer(LocalWorkspaceTransfer):
             allowed = False
         if not allowed:
             raise DriveTransferError("Unexpected official CLI operation")
-        if self.credential.expires_at - time.time() < 60:
-            raise DriveTransferError("The job authorization is too close to expiry")
-        # Construct only inside the trusted Job. No shell, no environment
-        # inheritance, no command logging, and no persistent CLI login.
-        return [str(self.executable), "--oauth_token=" + self.credential.access_token, *args]
+        return super()._command(args)
 
     def download(self, drive, record: dict, destination: Path) -> str:
         _require_isolated_job()
@@ -108,9 +177,9 @@ class CloudWorkspaceTransfer(LocalWorkspaceTransfer):
             raise DriveTransferError("Download destination is outside the private job directory")
         check_source_capacity(self.private, size)
         if not self._installed:
-            # Disable core dumps before handling a credential in a child process.
             import resource
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
             _install_cli(self.executable)
             self._installed = True
-        return super().download(drive, record, destination)
+        with _lock_native_profile():
+            return super().download(drive, record, destination)

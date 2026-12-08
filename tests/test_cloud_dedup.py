@@ -365,6 +365,17 @@ class FirestoreRestClaimsTests(unittest.TestCase):
             kwargs["params"]["currentDocument.updateTime"], old["updateTime"],
         )
 
+    def test_delete_releases_only_the_claimed_version(self):
+        claim = {"updateTime": "2026-11-14T00:00:00Z"}
+        for status, released in ((200, True), (404, False), (409, False), (412, False)):
+            with self.subTest(status=status):
+                self.session.request.return_value = self.response(status)
+                self.assertEqual(self.claims.delete(self.key, claim), released)
+                args, kwargs = self.session.request.call_args
+                self.assertEqual(args[0], "DELETE")
+                self.assertTrue(args[1].endswith("/" + self.key))
+                self.assertEqual(kwargs["params"]["currentDocument.updateTime"], claim["updateTime"])
+
     def test_publish_is_conditional_on_owner_version(self):
         old = {"updateTime": "2026-11-14T00:00:00Z", **_starting_document(10)}
         self.session.request.return_value = self.response(200)

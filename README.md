@@ -50,7 +50,7 @@ scribeflow transcribe '/path/to/한국어녹음.m4a' --format md
 
 ### Google Drive
 
-로컬 CLI와 원격 Worker는 공통 Drive 전사 코드를 사용합니다. 로컬의 검색·파일 정보·전사문 저장은 Google 공식 MCP, 음성 다운로드는 공식 Workspace CLI(gwscli)를 이용합니다. 직접 Drive REST 요청 및 rclone 연결은 사용하지 않습니다.
+로컬 CLI와 원격 Worker는 공통 Drive 전사 코드를 사용합니다. 검색·파일 정보·전사문 저장은 Google 공식 MCP, 음성 다운로드는 공식 Workspace CLI(gwscli)를 이용합니다. 직접 Drive REST 요청 및 rclone 연결은 사용하지 않습니다.
 
 1. Google Cloud 프로젝트에서 Drive MCP 서비스를 활성화하고 [Google의 MCP 인증 안내](https://developers.google.com/workspace/drive/api/guides/configure-mcp-server)에 따라 AI 에이전트용 데스크톱 OAuth 클라이언트를 준비합니다.
 2. 내려받은 OAuth 클라이언트 JSON은 저장소 외부의 비공개 위치에 보관합니다. 공식 Google OAuth 라이브러리로 데스크톱 브라우저에서 Drive 권한만 승인합니다. 공용 gcloud ADC 및 Cloud 관리 권한은 사용하지 않습니다.
@@ -97,7 +97,7 @@ scribeflow transcribe '파일_ID' --format md --output '전사문.md'
 
 파일은 Drive URL 또는 ID, 폴더는 URL·ID 또는 root로 지정합니다. 이전 gdrive: 경로와 rclone 인증은 지원하지 않습니다. 결과에는 실제 Drive 파일 ID·URL이 포함되며, paths는 예상 출력 파일명을 표시합니다.
 
-**전환 검증 상태:** 로컬 OAuth, MCP 검색·생성·조건부 갱신, 공통 코드에서 공식 CLI로 68,470,744바이트 음성 다운로드 및 SHA-256·ETag 검증을 확인했습니다. 원격 후보에도 공식 CLI 다운로드 경로를 연결했습니다. 현재 비활성 상태이며, 실제 인증·전송 검증을 완료하기 전에는 10 MB 직접 MCP 제한을 유지합니다. Cloud Run 임시 디스크(10 GiB, ext4)에서 512 MiB 메모리로 768 MiB 합성 데이터의 쓰기·읽기·SHA-256 검증과 임시 파일 제거를 확인했습니다. 후보는 256 MiB 고정 원본 상한 대신 실제 디스크 여유 공간을 검사합니다. 실제 원격 음성 다운로드와 전체 전사 검증은 아직 완료되지 않았습니다. 원격 후보에는 유료 전사 중복 방지 표식과 24시간 암호화 저장 복구를 구현했습니다. publish_transcription은 이전 전사 결과만 복구하며 다시 전사하지 않습니다. 기존 호스트의 대화형 승인과 최신 MCP의 다중 요청 승인 전달을 모두 구현했으며, 최신 프로토콜의 서버 인스턴스 재시작 이후 복구를 모의 통합 시험했습니다. 실제 호스트 승인·복구와 원격 공식 CLI의 안전한 인증을 검증하기 전에는 기존 운영 배포를 교체하지 않습니다.
+**전환 검증 상태:** 로컬 공통 코드와 독립적인 Cloud Run 시험 Job에서 공식 CLI로 68,470,744바이트 음성 다운로드에 성공했습니다. 원격 Worker 후보는 동일한 전송 코드와 별도 네이티브 CLI 프로필을 사용하며, Firestore 예약으로 프로필 사용을 직렬화합니다. Google 토큰을 CLI 인수로 넘기지 않습니다. Cloud Run 임시 디스크에서 768 MiB 합성 데이터의 무결성과 정리를 검증했으며, 원본 상한은 실제 디스크 공간으로 결정합니다. 실제 Worker의 MCP 계정 일치, 전사·저장·승인 복구, 연결 해제 및 운영 전환은 추가 검증이 필요합니다. 원격 후보는 그때까지 비활성이고 기존 운영 배포는 그대로 유지합니다. [원격 전송 구성 및 검증 절차](docs/cloud-run.md#원격-대용량-전송-후보-운영-미활성)
 
 ### 기존 전사문과 모델 갱신 정책 (CLI·MCP 공통)
 
@@ -111,7 +111,7 @@ scan은 파일 목록과 같은 폴더의 동명 TXT·MD를 비교합니다. 공
 
 ### ChatGPT 원격 MCP 사용
 
-[Cloud Run 배포 안내](docs/cloud-run.md)를 완료하면 ChatGPT에서 `ScribeFlow` MCP를 선택하고 Drive **파일 링크 또는 파일 ID**를 전달합니다. 원격 MCP는 연결된 Google 계정의 OAuth 권한으로 공식 Drive MCP를 호출합니다. 서버 측 rclone 설치나 별도 Drive 인증 파일은 필요 없습니다. 기존 원격 설치를 업데이트할 때는 [이미지 갱신 절차](docs/cloud-run.md#6-사용--시험--운영)를 사용하면 기존 Google Cloud 설정이 유지됩니다.
+[Cloud Run 배포 안내](docs/cloud-run.md)를 완료하면 ChatGPT에서 `ScribeFlow` MCP를 선택하고 Drive **파일 링크 또는 파일 ID**를 전달합니다. 원격 MCP는 연결된 Google 계정의 OAuth 권한으로 공식 Drive MCP를 호출합니다. 서버 측 rclone 설치는 필요 없습니다. 원격 대용량 전송 후보에는 동일 계정으로 직접 승인한 전용 Workspace CLI 프로필이 필요합니다. 기존 원격 설치를 업데이트할 때는 [이미지 갱신 절차](docs/cloud-run.md#6-사용--시험--운영)를 사용하면 기존 Google Cloud 설정이 유지됩니다.
 
 - `transcribe_audio`는 새 녹음을 전사합니다. 기본 `output_format="txt"`이며, `output_format="md"`를 선택하면 Markdown으로 저장합니다. 같은 파일의 실행 중 작업은 재사용합니다. 완료 후 새로운 요청은 현재 Drive 상태와 Worker 모델을 다시 확인합니다. 원본 SHA-256이 일치하는 기존 TXT·MD는 위 모델 갱신 정책에 따라 재사용하거나 기존 ID에 갱신합니다. 실패한 작업 등을 다시 시도할 때 `retry=True`를 사용할 수 있습니다.
 - `retranscribe_audio`는 선택한 녹음을 현재 설정 모델로 다시 전사하고, 원본 SHA-256이 일치하는 기존 TXT 또는 선택한 Markdown(`output_format="md"`)의 내용만 갱신합니다. 같은 Drive 파일 ID와 링크가 유지됩니다. 새 전사에 OpenAI API 사용료가 발생합니다.

@@ -108,6 +108,17 @@ class FirestoreJobClaims:
         response.raise_for_status()
         return response.json()
 
+    def delete(self, key: str, claim: dict) -> bool:
+        """Release only the exact claim version; never delete a newer owner."""
+        response = self.session.request(
+            "DELETE", self._document_url(key),
+            params={"currentDocument.updateTime": claim["updateTime"]}, timeout=20,
+        )
+        if response.status_code in (404, 409, 412):
+            return False
+        response.raise_for_status()
+        return True
+
     def publish(self, key: str, claim: dict, operation: str) -> None:
         """Save the Cloud Run operation using the exact claimed version."""
         fields = claim["fields"]
