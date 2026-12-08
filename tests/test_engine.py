@@ -156,7 +156,8 @@ class LosslessAudioTests(unittest.TestCase):
             self.assertLess(len(original), MAX_UPLOAD_BYTES)
             response = types.GenerateContentResponse(candidates=[types.Candidate(
                 finish_reason="STOP", content=types.Content(parts=[types.Part(text="speech")]))])
-            with patch("scribeflow.gemini_transcribe.create_client") as create:
+            with patch("scribeflow.gemini_transcribe.MAX_SECONDS", 125), \
+                 patch("scribeflow.gemini_transcribe.create_client") as create:
                 generate = create.return_value.models.generate_content
                 generate.return_value = response
                 transcribe_file(source, root / "output", model=MODEL)
@@ -164,10 +165,116 @@ class LosslessAudioTests(unittest.TestCase):
                 chunks = manifest["chunks"]
                 self.assertGreater(len(chunks), 1)
                 self.assertEqual(generate.call_count, len(chunks))
-                self.assertTrue(all(c["end"] - c["start"] <= MAX_SECONDS for c in chunks))
+                self.assertTrue(all(c["end"] - c["start"] <= 125 for c in chunks))
                 self.assertEqual(chunks[0]["start"], 0)
                 self.assertGreater(chunks[-1]["end"], 259)
                 self.assertEqual(source.read_bytes(), original)
+
+    def test_gemini_plain_uses_larger_limit_and_detail_remains_conservative(self):
+        from google.genai import types
+        from scribeflow.gemini_transcribe import MODEL
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = self.make_audio(root, ".m4a", duration=130)
+            size = source.stat().st_size
+            response = types.GenerateContentResponse(candidates=[types.Candidate(
+                finish_reason="STOP", content=types.Content(parts=[types.Part(
+                    text="speech", audio_transcription=types.Transcription(
+                        text="speech", speaker_label="spk_1"))]))])
+            with patch("scribeflow.engine.MAX_UPLOAD_BYTES", size // 2), \
+                 patch("scribeflow.engine.CHUNK_TARGET_BYTES", size // 3), \
+                 patch("scribeflow.gemini_transcribe.create_client") as create:
+                generate = create.return_value.models.generate_content
+                generate.return_value = response
+                transcribe_file(source, root / "plain", model=MODEL)
+                self.assertEqual(generate.call_count, 1)
+                self.assertEqual(generate.call_args.kwargs["contents"][0].inline_data.data, source.read_bytes())
+                generate.reset_mock()
+                transcribe_file(source, root / "speakers", model=MODEL, detail="speakers")
+                self.assertGreater(generate.call_count, 1)
+
+    def test_gemini_confirmed_empty_splits_only_failed_range_and_reuses_children(self):
+        from google.genai import types
+        from scribeflow.gemini_transcribe import MODEL
+        from scribeflow.pipeline import assemble_transcript
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = self.make_audio(root, ".m4a", duration=280)
+            original = source.read_bytes()
+            good = lambda text: types.GenerateContentResponse(candidates=[types.Candidate(
+                finish_reason="STOP", content=types.Content(parts=[types.Part(text=text)]))])
+            empty = types.GenerateContentResponse(candidates=[types.Candidate(finish_reason="STOP")])
+            output = root / "output"
+            with patch("scribeflow.engine.detect_silence_cut", return_value=None), \
+                 patch("scribeflow.gemini_transcribe.create_client") as create:
+                generate = create.return_value.models.generate_content
+                generate.side_effect = [good("first"), empty, good("child one"), good("child two")]
+                transcribe_file(source, output, model=MODEL, chunk_seconds=140, overlap_seconds=0)
+                self.assertEqual(generate.call_count, 4)
+                manifest = json.loads((output / "manifest.json").read_text())
+                text, _ = assemble_transcript(output, manifest["chunks"])
+                self.assertIn("[00:00:00–00:02:20]\nfirst", text)
+                self.assertIn("[00:02:20–00:03:30]\nchild one", text)
+                self.assertIn("child two", text)
+                transcribe_file(source, output, model=MODEL, chunk_seconds=140, overlap_seconds=0)
+                self.assertEqual(generate.call_count, 4)
+            self.assertEqual(source.read_bytes(), original)
+
+    def test_uncertain_child_does_not_repeat_successful_parent_or_child(self):
+        from google.genai import types
+        from scribeflow.gemini_transcribe import MODEL
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = self.make_audio(root, ".m4a", duration=12)
+            limit = types.GenerateContentResponse(candidates=[types.Candidate(finish_reason="MAX_TOKENS")])
+            good = types.GenerateContentResponse(candidates=[types.Candidate(
+                finish_reason="STOP", content=types.Content(parts=[types.Part(text="speech")]))])
+            output = root / "output"
+            with patch("scribeflow.gemini_transcribe.create_client") as create:
+                generate = create.return_value.models.generate_content
+                generate.side_effect = [limit, good, TimeoutError("ambiguous response")]
+                with self.assertRaises(TimeoutError):
+                    transcribe_file(source, output, model=MODEL, overlap_seconds=0)
+                self.assertTrue((output / "transcripts" / "0001-1.json").exists())
+                with self.assertRaisesRegex(RuntimeError, "uncertain"):
+                    transcribe_file(source, output, model=MODEL, overlap_seconds=0)
+                self.assertEqual(generate.call_count, 3)
+                self.assertFalse((output / "transcripts" / "0001.json").exists())
+
+    def test_split_budget_stops_at_original_duration_and_policy_errors_never_split(self):
+        from google.genai import types
+        from scribeflow.gemini_transcribe import MODEL, GeminiTranscriptionError
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = self.make_audio(root, ".m4a", duration=12)
+            for reason, expected in (("MAX_TOKENS", 2), ("SAFETY", 1)):
+                with self.subTest(reason=reason), patch("scribeflow.gemini_transcribe.create_client") as create:
+                    generate = create.return_value.models.generate_content
+                    generate.return_value = types.GenerateContentResponse(candidates=[types.Candidate(finish_reason=reason)])
+                    with self.assertRaises(GeminiTranscriptionError):
+                        transcribe_file(source, root / reason, model=MODEL, overlap_seconds=0)
+                    self.assertEqual(generate.call_count, expected)
+
+    def test_openai_explicit_payload_rejection_splits_but_not_auth_error(self):
+        import httpx2 as httpx
+        from openai import APIStatusError
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = self.make_audio(root, ".m4a", duration=12)
+            for status, expected in ((413, 3), (401, 1)):
+                with self.subTest(status=status), \
+                     patch("scribeflow.engine.get_api_key", return_value="test"), \
+                     patch("openai.OpenAI") as client:
+                    create = client.return_value.audio.transcriptions.create
+                    exc = APIStatusError("provider response", response=httpx.Response(
+                        status, request=httpx.Request("POST", "https://example.invalid")), body={})
+                    create.side_effect = [exc, SimpleNamespace(text="one"), SimpleNamespace(text="two")]
+                    if status == 413:
+                        transcribe_file(source, root / str(status), overlap_seconds=0)
+                    else:
+                        with self.assertRaises(APIStatusError):
+                            transcribe_file(source, root / str(status), overlap_seconds=0)
+                    self.assertEqual(create.call_count, expected)
 
     def test_auto_language_omits_api_language_hint(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -7,9 +7,9 @@
     "Restore of current baseline not exercised"
   ],
   "primary_verification": {
-    "image": "ghcr.io/ljy0317/scribeflow@sha256:ad2469980eece600c79a607ca4ddea2bd1896934785d57b8dfe903b3e837ed3c",
-    "ci_run": 48005933836,
-    "scope": "Existing single-account deployment; live short Gemini transcription and separate TXT publication verified.",
+    "image": "ghcr.io/ljy0317/scribeflow@sha256:a41f0771b88639615bfa90e0027ce7fd28987ef797e944b74f85a6b144793f83",
+    "ci_run": 48015402950,
+    "scope": "Current compatible primary; live account and earlier result readback; short Gemini inference verified on previous image.",
     "verified": [
       "Live ChatGPT account connection",
       "68 MB production download and existing TXT reuse",
@@ -21,21 +21,21 @@
     ]
   },
   "compatible_primary_deployment": {
-    "from_image": "ghcr.io/ljy0317/scribeflow@sha256:da61de7d08dc87772723b8f6fe87e4c05fa68485566f1bcb7723c01fed4458f1",
-    "to_image": "ghcr.io/ljy0317/scribeflow@sha256:ad2469980eece600c79a607ca4ddea2bd1896934785d57b8dfe903b3e837ed3c",
-    "ci_run": 48005933836,
-    "scope": "User-requested compatible update adding optional Gemini speech model; unchanged Google OAuth, default model and data lifecycle",
-    "revision": "scribeflow-mcp-00020-mps",
+    "from_image": "ghcr.io/ljy0317/scribeflow@sha256:ad2469980eece600c79a607ca4ddea2bd1896934785d57b8dfe903b3e837ed3c",
+    "to_image": "ghcr.io/ljy0317/scribeflow@sha256:a41f0771b88639615bfa90e0027ce7fd28987ef797e944b74f85a6b144793f83",
+    "ci_run": 48015402950,
+    "scope": "User-requested compatible primary update: shared optional transcription settings and conservative Gemini chunking; unchanged OAuth and default GPT",
+    "revision": "scribeflow-mcp-00021-c8j",
     "verified": [
       "CI tests and image publication",
       "Gateway serving 100% traffic",
-      "Worker image update",
-      "Existing ChatGPT account read-only connection",
-      "ChatGPT tool snapshot refresh",
-      "Live Gemini transcription and separate TXT publication"
+      "Worker image updated to same immutable reference",
+      "Existing ChatGPT profile and earlier Gemini result receipt readback"
     ],
     "pending": [
-      "Full-length Gemini stability and actual credit application not verified"
+      "Host tool schema refresh for detail",
+      "Live optional speaker and word timing validation",
+      "Full-length Gemini stability and actual credit application"
     ]
   }
 }

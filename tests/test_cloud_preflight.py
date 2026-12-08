@@ -280,13 +280,28 @@ esac
             return {"metadata": {"name": name}, "status": {
                 "completionTime": (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()}}
         executions = [execution("recent", 1), execution("expired", 8)]
-        revisions = [{"metadata": {"name": name}} for name in ("current", "tagged", "obsolete")]
+        revisions = [{"metadata": {"name": name}} for name in ("current", "tagged", "rollback", "obsolete")]
+        checkpoint = self.root / "baseline.json"
+        checkpoint.write_text(json.dumps({
+            "phase": "verified_current_baseline", "project": "example-project",
+            "gateway": "scribeflow-mcp", "worker": "scribeflow-transcribe",
+            "gateway_region": "asia-northeast3", "worker_region": "us-central1",
+            "gateway_revision": "rollback",
+            "image": "ghcr.io/example/scribeflow@sha256:" + "b" * 64,
+        }))
+        with patch.object(module, "gateways", return_value=[self.service]), \
+             patch.object(module, "query", side_effect=[worker, executions, revisions]), \
+             patch.object(module, "mutate") as mutate:
+            module.prune(True, baseline=checkpoint, verified_revision="current")
+        self.assertEqual([c.args for c in mutate.call_args_list], [
+            ("run", "revisions", "delete", "obsolete", "--region=asia-northeast3"),
+            ("run", "jobs", "executions", "delete", "expired", "--region=us-central1"),
+        ])
         with patch.object(module, "gateways", return_value=[self.service]), \
              patch.object(module, "query", side_effect=[worker, executions, revisions]), \
              patch.object(module, "mutate") as mutate:
             module.prune(True)
         self.assertEqual([c.args for c in mutate.call_args_list], [
-            ("run", "revisions", "delete", "obsolete", "--region=asia-northeast3"),
             ("run", "jobs", "executions", "delete", "expired", "--region=us-central1"),
         ])
 

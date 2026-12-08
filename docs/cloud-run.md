@@ -102,7 +102,7 @@ bash scripts/enable-mcp-access.sh
 
 첫 번째 스크립트는 필요한 Google Cloud API, 앱 전용 서비스 계정, `scribeflow-oauth` Firestore 데이터베이스를 설정하고 **비공개 상태**로 Cloud Run MCP 서버와 전사 Job을 배포합니다. 두 번째 스크립트는 익명 MCP 도구 요청에 **401**, OAuth 메타데이터에 **200**이 반환되는지 확인한 다음 외부 연결을 활성화합니다. `*.a.run.app`과 위 고정 주소가 달라도 Cloud Run의 주소 별칭이므로 **ChatGPT와 Google OAuth에는 위 고정 주소를 사용**합니다.
 
-일반 push·PR의 CI는 테스트 및 이미지 빌드를 검증하되 이미지를 보관하지 않습니다. 실제 배포할 때만 GitHub Actions의 Tests 워크플로를 `main`에서 수동 실행합니다(`deployed_sha` 비움; CLI: `gh workflow run tests.yml --ref main`). 검증된 이미지는 GHCR의 `sha-<전체 커밋 SHA>` 태그로 게시됩니다. 배포 스크립트는 현재 커밋의 공개 이미지를 사용합니다. 포크의 이미지나 정확한 이미지 다이제스트를 지정하려면 `SCRIBEFLOW_IMAGE`를 설정합니다. 처음 게시한 패키지는 기본적으로 비공개이므로 공개 배포를 하려면 GitHub **Packages → 패키지 설정 → 공개 범위**에서 Public으로 설정합니다. 실행 시 필요한 자격증명은 Secret Manager에서 주입합니다. [GitHub 패키지 공개 범위](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)
+일반 push·PR의 CI는 테스트 및 이미지 빌드를 검증하되 이미지를 보관하지 않습니다. 실제 배포할 때만 GitHub Actions의 Tests 워크플로를 `main`에서 수동 실행합니다(CLI: `gh workflow run tests.yml --ref main`). 검증된 이미지는 GHCR의 `sha-<전체 커밋 SHA>` 태그로 게시됩니다. 배포 스크립트는 현재 커밋의 공개 이미지를 사용합니다. 포크의 이미지나 정확한 이미지 다이제스트를 지정하려면 `SCRIBEFLOW_IMAGE`를 설정합니다. 처음 게시한 패키지는 기본적으로 비공개이므로 공개 배포를 하려면 GitHub **Packages → 패키지 설정 → 공개 범위**에서 Public으로 설정합니다. 실행 시 필요한 자격증명은 Secret Manager에서 주입합니다. [GitHub 패키지 공개 범위](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)
 
 ChatGPT의 **Plugins → 사용자 지정 MCP 서버 추가**(UI 명칭은 변경 가능)에서 다음과 같이 설정합니다.
 
@@ -153,7 +153,7 @@ gcloud projects add-iam-policy-binding "$GCP_PROJECT" \
   --role="projects/$GCP_PROJECT/roles/ScribeFlowModelPredictor" --condition=None
 ```
 
-같은 역할이 이미 존재하면 권한을 확인하고 재사용합니다. 완전 제거 시 해당 앱 전용 역할과 바인딩도 제거합니다. `transcribe_audio(..., model="gemini-3.5-transcribe")`를 호출하면 별도 모델명 TXT·MD에 저장합니다. 원본 OpenAI 전사문을 교체하는 것은 명시적인 `retranscribe_audio` 요청만 허용합니다. Google SDK 3.8 이상, Python 3.11 이상을 사용하며 Cloud Run은 기존 런타임 서비스 계정 인증을 이용합니다. 로컬 사용은 `scribeflow[gemini]`와 적절한 ADC 및 `GOOGLE_CLOUD_PROJECT`가 필요합니다. 기본은 VERBATIM·언어 자동 감지·키워드 없음·TXT·`detail="plain"`입니다. 에이전트는 공통 도구의 힌트를 보고 필요한 값만 선택합니다. GPT는 자유 형식 맥락을 지원하고 Gemini는 맥락에서 관련 전문용어만 전달할 수 있습니다. Gemini 선택 시 `detail="speakers"`, `"words"`, `"speakers_and_words"`는 실험적인 선택 옵션이며 별도 전사문을 생성합니다. 화자 번호와 단어 시간은 구간 기준이며 단어 타이밍은 정확도를 낮출 수 있습니다. 약 2분 단위로 보수적으로 분할하는 것은 현재 ScribeFlow의 안정성 제한이며 공급자의 최대 길이와 다릅니다. SMART 편집은 노출하지 않습니다.
+같은 역할이 이미 존재하면 권한을 확인하고 재사용합니다. 완전 제거 시 해당 앱 전용 역할과 바인딩도 제거합니다. `transcribe_audio(..., model="gemini-3.5-transcribe")`를 호출하면 별도 모델명 TXT·MD에 저장합니다. 원본 OpenAI 전사문을 교체하는 것은 명시적인 `retranscribe_audio` 요청만 허용합니다. Google SDK 3.8 이상, Python 3.11 이상을 사용하며 Cloud Run은 기존 런타임 서비스 계정 인증을 이용합니다. 로컬 사용은 `scribeflow[gemini]`와 적절한 ADC 및 `GOOGLE_CLOUD_PROJECT`가 필요합니다. 기본은 VERBATIM·언어 자동 감지·키워드 없음·TXT·`detail="plain"`입니다. 에이전트는 공통 도구의 힌트를 보고 필요한 값만 선택합니다. GPT는 자유 형식 맥락을 지원하고 Gemini는 맥락에서 관련 전문용어만 전달할 수 있습니다. Gemini 선택 시 `detail="speakers"`, `"words"`, `"speakers_and_words"`는 실험적인 선택 옵션이며 별도 전사문을 생성합니다. 화자 번호와 단어 시간은 구간 기준이며 단어 타이밍은 정확도를 낮출 수 있습니다. 일반 전사의 최초 상한은 25분·38MB, 실험적인 화자/단어 시간 정보의 최초 상한은 125초·25MB입니다. 공식 최대 한도로 보장하지 않습니다. 일반 전사에서 명시적 용량·출력 제한 및 긴 구간의 명시적 빈 완료 응답에만 실패 구간을 자동 세분합니다. 최대 두 단계, 추가 처리 예정 길이는 최초 계획 길이 이내이며 이미 완료된 구간을 다시 보내지 않습니다. 불확실한 네트워크 응답·권한·정책·할당량 문제에는 재호출하지 않습니다. SMART 편집은 노출하지 않습니다.
 
 **모델 변경(관리자용):** Cloud Run 콘솔에서 `scribeflow-transcribe` Job의 환경변수 `SCRIBEFLOW_TRANSCRIPTION_MODEL`에 해당 OpenAI 전사 API에서 사용할 모델 ID를 설정합니다. 기본값은 `gpt-transcribe`입니다. 현재 SDK의 전사 API·언어 및 키워드 매개변수와 호환되는 모델을 지정하세요. 고정 스냅샷 ID가 제공되면 직접 설정할 수 있습니다. 다음 실행부터 적용되며 모델 변경 자체로 전체 Drive를 갱신하지 않습니다. 사용자가 특정 파일의 전사를 요청하면 공통 정책에서 명시한 상위 모델 관계를 확인해 갱신합니다. 알려지지 않은 모델 변경은 품질 확인 후 명시적으로 재전사를 요청하세요. 모델 ID와 스냅샷이 같은 전사본의 내부 변경 이력은 TXT에서 판별할 수 없습니다.
 
@@ -199,15 +199,17 @@ python3 scripts/cloud-run-resources.py rollout-plan
 
 ### 배포 검증 후 정리
 
-활성 전사가 없고 Gateway·Worker가 새 커밋으로 실제 전사를 완료한 후 실행합니다.
+활성 전사가 없고 Gateway·Worker의 현재 불변 이미지로 실제 전사가 완료된 것을 확인한 후, 비공개 복구 기준점(checkpoint.json: 프로젝트, Gateway/Worker 이름·리전, gateway_revision, image, phase=verified_current_baseline)을 보존합니다. 기존 복구 기준점과 별도로 보존할 이전 정상 리비전이 있다면 `--keep-revision`을 반복 지정합니다.
 
 ```bash
-python3 scripts/cloud-run-resources.py prune
-python3 scripts/cloud-run-resources.py prune --apply
-gh workflow run tests.yml --ref main -f deployed_sha="$(git rev-parse HEAD)"
+# 전용 프로젝트와 현재 검증된 리비전, 실제 복구 기준점을 지정합니다.
+python3 scripts/cloud-run-resources.py prune --registry \
+  --baseline "$RECOVERY_CHECKPOINT" --verified-revision "$VERIFIED_REVISION" \
+  --keep-revision "$ROLLBACK_REVISION"
+# 위 계획에서 삭제 대상과 보존 대상을 확인한 뒤 같은 인수로 --apply 추가
 ```
 
-정리는 트래픽·태그가 연결되지 않은 이전 Gateway 리비전과 7일 지난 완료 실행을 제거합니다. GitHub 워크플로는 현재 배포 커밋의 이미지만 보존합니다. 등록되지 않은 사용자 이미지 태그나 활성 리소스는 삭제하지 않습니다. 배포하지 않는 동안은 Cloud Run의 자체 기록 수 제한이 적용되며, 7일 정리는 위 관리 명령을 실행할 때 적용됩니다. GitHub Actions 로그 보존은 저장소 설정에서 7일로, 전용 Cloud 프로젝트의 일반 로그도 필요에 따라 7일로 설정합니다. 필수 감사 로그의 플랫폼 보존기간은 유지합니다.
+현재 리비전과 트래픽·태그 경로, 복구 기준점, 명시적 복구 리비전을 보호합니다. 기준점이나 검증 리비전이 없으면 리비전을 삭제하지 않습니다. 7일 지난 완료 실행은 정리할 수 있습니다. `--registry`는 공개 GHCR 패키지의 실제 매니페스트를 읽고, 현재/복구 이미지, 활성 브랜치의 빌드, 사용자 태그와 각 하위 매니페스트를 함께 보호합니다. 독립적인 미태그 매니페스트도 보존합니다. Cloud Run 삭제 결과를 먼저 확인한 후에만 불필요한 레지스트리 기록을 제거합니다. GitHub CLI에 패키지 조회·삭제 및 Actions 관리 권한이 필요합니다. 다른 프로젝트나 외부 배포에서 이미지 다이제스트를 직접 참조하면 반드시 해당 이미지도 보존해야 하므로 전용 배포가 아닌 경우 직접 레지스트리 정리 전에 참조를 확인하세요. CI가 실행 중이면 레지스트리 삭제를 중단합니다. 기존 GitHub 단독 정리 워크플로는 Cloud 참조를 확인할 수 없어 사용하지 않습니다. 정리 명령은 기본적으로 읽기 전용이며 `--apply`로 적용합니다. GitHub Actions/일반 Cloud 로그의 7일 보존과 필수 감사 로그의 플랫폼 보존 기간은 유지합니다.
 
 ### 저비용 운영 구성
 

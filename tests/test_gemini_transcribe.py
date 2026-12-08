@@ -77,3 +77,16 @@ class GeminiResponseTests(unittest.TestCase):
             with self.assertRaises(GeminiTranscriptionError) as err:
                 transcribe_chunk(client, audio, language="auto", keywords=())
             self.assertEqual(err.exception.code, "gemini_no_parts")
+
+
+    def test_confirmed_empty_stop_is_distinct_from_unconfirmed_no_parts(self):
+        from google.genai import types
+        with tempfile.TemporaryDirectory() as directory:
+            audio = Path(directory) / "example.wav"
+            audio.write_bytes(b"synthetic")
+            client = Mock()
+            client.models.generate_content.return_value = types.GenerateContentResponse(
+                candidates=[types.Candidate(finish_reason="STOP")])
+            with self.assertRaises(GeminiTranscriptionError) as err:
+                transcribe_chunk(client, audio, language="auto", keywords=())
+            self.assertEqual(err.exception.code, "gemini_empty_response")

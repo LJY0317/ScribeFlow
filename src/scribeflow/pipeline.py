@@ -193,18 +193,20 @@ def assemble_transcript(
         result_path = job_dir / "transcripts" / f"{chunk['index']:04d}.json"
         if result_path.exists():
             result = json.loads(result_path.read_text(encoding="utf-8"))
-            text = result["text"]
             languages.extend(result["languages"])
+            ranges = result.get("segments", [{**chunk, "text": result["text"]}])
         else:
             # Older resumable jobs cached the text alone.
-            text = result_path.with_suffix(".txt").read_text(encoding="utf-8").strip()
-        if not text:
-            continue
-        text = format_paragraphs(text).strip() if detail == "plain" else text.strip()
-        start = clock(chunk["start"])
-        end = clock(ceil(chunk["end"]))
-        heading = "## " if output_format == "md" else ""
-        segments.append(f"{heading}[{start}–{end}]\n{text}")
+            ranges = [{**chunk, "text": result_path.with_suffix(".txt").read_text(encoding="utf-8").strip()}]
+        for item in ranges:
+            text = item["text"]
+            if not text:
+                continue
+            text = format_paragraphs(text).strip() if detail == "plain" else text.strip()
+            start = clock(item["start"])
+            end = clock(ceil(item["end"]))
+            heading = "## " if output_format == "md" else ""
+            segments.append(f"{heading}[{start}–{end}]\n{text}")
     text = "\n\n".join(segments)
     return (text + "\n" if text else ""), tuple(dict.fromkeys(languages))
 

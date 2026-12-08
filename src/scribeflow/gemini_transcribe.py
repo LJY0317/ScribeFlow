@@ -7,9 +7,12 @@ import re
 from pathlib import Path
 
 MODEL = "gemini-3.5-transcribe"
-# Conservative application cap, not the provider's advertised maximum.
-# A real 120.012-second excerpt passed; long requests remain unvalidated.
-MAX_SECONDS = 125
+# Application limits, not guaranteed provider limits. A 26m07s/38.33 MB
+# plain request passed; 44m45s returned STOP with no parts.
+MAX_SECONDS = 1500
+MAX_BYTES = 38_000_000
+TARGET_BYTES = 37_000_000
+DETAIL_MAX_SECONDS = 125
 MIME_TYPES = {
     ".flac": "audio/flac", ".mp3": "audio/mp3", ".mp4": "audio/mp4",
     ".mpeg": "audio/mpeg", ".mpga": "audio/mpga", ".m4a": "audio/m4a",
@@ -123,5 +126,12 @@ def transcribe_chunk(client, audio: Path, *, language: str, keywords: tuple[str,
         feedback = response.prompt_feedback
         if feedback and feedback.block_reason:
             raise GeminiTranscriptionError("gemini_prompt_blocked")
+        # An explicit completed response with no parts is different from an
+        # unconfirmed/malformed response. Only the former may be subdivided.
+        if response.candidates and all(
+            getattr(c.finish_reason, "value", c.finish_reason) == "STOP"
+            for c in response.candidates
+        ):
+            raise GeminiTranscriptionError("gemini_empty_response")
         raise GeminiTranscriptionError("gemini_no_parts")
     return "\n".join(texts), languages

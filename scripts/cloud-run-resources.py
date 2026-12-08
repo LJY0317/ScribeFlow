@@ -1,5 +1,6 @@
 """Discover deployed ScribeFlow resources using gcloud; never read secret payloads."""
 
+import argparse
 import json
 import os
 import re
@@ -383,14 +384,10 @@ def disconnect_all(apply=False):
     print("Dedicated account state reset. Gateway remains private; re-enroll before reopening.")
 
 
-def prune(apply=False):
-    """Remove only unreferenced revisions and expired completed executions."""
-    services = gateways()
-    if len(services) != 1:
-        sys.exit("Pruning requires one verified Gateway deployment.")
-    service = services[0]
+def prune(apply=False, *, baseline=None, verified_revision=None, keep_revisions=(), registry=False):
+    """Prune only after live verification and preservation of rollback anchors."""
+    service, worker_region, job, image = selected_target()
     gateway_region = region(service)
-    worker_region, job, image = gateway_route(service)
     worker = query("run", "jobs", "describe", job, f"--region={worker_region}")
     spec = worker["spec"]["template"]["spec"]["template"]["spec"]
     if spec["containers"][0]["image"] != image:
@@ -406,6 +403,30 @@ def prune(apply=False):
     if any(not e.get("status", {}).get("completionTime") for e in executions):
         sys.exit("Transcription is active; finish it before pruning release artifacts.")
     revisions = query("run", "revisions", "list", f"--service={SERVICE}", f"--region={gateway_region}")
+    by_name = {r["metadata"]["name"]: r for r in revisions}
+    baseline_image = None
+    if baseline:
+        checkpoint = json.loads(Path(baseline).read_text())
+        if (checkpoint.get("phase") != "verified_current_baseline"
+                or checkpoint.get("project") != PROJECT
+                or checkpoint.get("gateway") != SERVICE
+                or checkpoint.get("worker") != job
+                or checkpoint.get("gateway_region") != gateway_region
+                or checkpoint.get("worker_region") != worker_region):
+            sys.exit("Recovery checkpoint does not describe the selected deployment.")
+        baseline_revision = checkpoint.get("gateway_revision")
+        baseline_image = checkpoint.get("image")
+        if not baseline_revision or not re.fullmatch(r"ghcr\.io/[^@]+@sha256:[a-f0-9]{64}", baseline_image or ""):
+            sys.exit("Recovery checkpoint must contain an immutable image and revision.")
+        protected.add(baseline_revision)
+    protected.update(keep_revisions)
+    if not protected <= set(by_name):
+        sys.exit("A protected revision is missing; no resources deleted.")
+    # A valid checkpoint and the operator's exact verified revision are
+    # required before removing any rollback revision. Otherwise retain all.
+    if not baseline or verified_revision != current:
+        protected.update(by_name)
+        print("No matching verified revision and recovery checkpoint; retaining all Gateway revisions.")
     cutoff = datetime.now(timezone.utc) - timedelta(days=7)
     targets = [
         ("revision", r["metadata"]["name"], gateway_region)
@@ -416,15 +437,49 @@ def prune(apply=False):
         for e in executions if datetime.fromisoformat(
             e["status"]["completionTime"].replace("Z", "+00:00")) < cutoff
     )
-    print(f"Keeping current Gateway {current} and Worker image {image}.")
+    registry_args = None
+    if registry:
+        if apply and (not baseline or verified_revision != current):
+            sys.exit("Registry deletion requires the verified current revision and recovery checkpoint.")
+        match = re.fullmatch(r"ghcr\.io/([^/@]+/[^/@]+)@(sha256:[a-f0-9]{64})", image)
+        if not match:
+            sys.exit("Registry pruning requires the deployed immutable GHCR image.")
+        repository, live_digest = match.groups()
+        digests = {live_digest}
+        if baseline_image:
+            if not baseline_image.startswith("ghcr.io/" + repository + "@"):
+                sys.exit("Recovery image belongs to a different repository.")
+            digests.add(baseline_image.rsplit("@", 1)[1])
+        for name in protected:
+            rev = by_name[name]
+            reference = rev.get("status", {}).get("imageDigest") or rev["spec"]["containers"][0]["image"]
+            if not re.fullmatch(r".+@sha256:[a-f0-9]{64}", reference):
+                sys.exit("Cannot identify a protected revision's manifest.")
+            if f"/ghcr.io/{repository}@" not in reference and not reference.startswith("ghcr.io/" + repository + "@"):
+                sys.exit("Protected revision references another registry; inspect it before pruning.")
+            digests.add(reference.rsplit("@", 1)[1])
+        registry_args = [sys.executable, str(Path(__file__).with_name("prune-ghcr.py")), "--repo", repository]
+        for digest in sorted(digests):
+            registry_args.extend(["--keep-digest", digest])
+        # Verify all preserved registry dependencies before touching Cloud Run.
+        subprocess.run(registry_args, check=True)
+    print(f"Keeping Gateway revisions {sorted(protected)} and Worker image {image}.")
     for kind, name, location in targets:
         print(f"{'Deleting' if apply else 'Would delete'} {kind} {name} ({location})", flush=True)
         if apply:
             args = ("run", "revisions", "delete") if kind == "revision" else ("run", "jobs", "executions", "delete")
             mutate(*args, name, f"--region={location}")
-    print(f"{len(targets)} obsolete resources {'removed' if apply else 'identified'}.")
-
-
+    if apply and registry_args:
+        # Don't prune a registry build until the Cloud revision is absent.
+        fresh, fresh_region, fresh_job, fresh_image = selected_target()
+        if (fresh_region, fresh_job, fresh_image) != (worker_region, job, image):
+            sys.exit("Deployment changed during cleanup; registry left intact.")
+        fresh_names = {r["metadata"]["name"] for r in query(
+            "run", "revisions", "list", f"--service={SERVICE}", f"--region={gateway_region}")}
+        if fresh_names != protected:
+            sys.exit("Revision inventory changed; registry left intact.")
+        subprocess.run([*registry_args, "--apply"], check=True)
+    print(f"{len(targets)} obsolete Cloud resources {'removed' if apply else 'identified'}.")
 
 
 if __name__ == "__main__":
@@ -452,7 +507,16 @@ if __name__ == "__main__":
         disconnect_all()
     elif sys.argv[1:] == ["disconnect-all", "--apply", "--google-grant-revoked"]:
         disconnect_all(True)
-    elif sys.argv[1:] in (["prune"], ["prune", "--apply"]):
-        prune("--apply" in sys.argv)
+    elif len(sys.argv) >= 2 and sys.argv[1] == "prune":
+        parser = argparse.ArgumentParser(description="Remove obsolete release resources; default is dry run.")
+        parser.add_argument("--apply", action="store_true")
+        parser.add_argument("--registry", action="store_true")
+        parser.add_argument("--baseline")
+        parser.add_argument("--verified-revision")
+        parser.add_argument("--keep-revision", action="append", default=[])
+        options = parser.parse_args(sys.argv[2:])
+        prune(options.apply, baseline=options.baseline,
+              verified_revision=options.verified_revision,
+              keep_revisions=options.keep_revision, registry=options.registry)
     else:
-        sys.exit("Usage: cloud-run-resources.py release-gate|primary-update-gate CURRENT_IMAGE TARGET_IMAGE|target|rollout-plan|rollout-check GATEWAY_REGION WORKER_REGION JOB IMAGE|native-profile-config|native-migration-plan|inventory|retention|require-idle-worker REGION JOB|disconnect-all [--apply --google-grant-revoked]|prune [--apply]")
+        sys.exit("Usage: cloud-run-resources.py release-gate|primary-update-gate CURRENT_IMAGE TARGET_IMAGE|target|rollout-plan|rollout-check GATEWAY_REGION WORKER_REGION JOB IMAGE|native-profile-config|native-migration-plan|inventory|retention|require-idle-worker REGION JOB|disconnect-all [--apply --google-grant-revoked]|prune [--apply] [--registry] [--baseline PATH --verified-revision NAME --keep-revision NAME]")

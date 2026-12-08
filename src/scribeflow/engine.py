@@ -36,11 +36,31 @@ def model_provider(model: str) -> str:
     return "Google" if model == gemini_transcribe.MODEL else "OpenAI"
 
 
-def auto_chunk_seconds(duration: float, size_bytes: int) -> int:
-    """Estimate a safe copy-only chunk length from the real file size."""
-    if size_bytes <= MAX_UPLOAD_BYTES:
+def auto_chunk_seconds(
+    duration: float, size_bytes: int, *, max_bytes: int | None = None,
+    target_bytes: int | None = None, headroom: float = 0.85,
+) -> int:
+    """Estimate a copy-only chunk length; actual bytes are checked before upload."""
+    max_bytes = MAX_UPLOAD_BYTES if max_bytes is None else max_bytes
+    target_bytes = CHUNK_TARGET_BYTES if target_bytes is None else target_bytes
+    if size_bytes <= max_bytes:
         return max(1, int(duration) + 1)
-    return max(1, int(duration * CHUNK_TARGET_BYTES / size_bytes * 0.85))
+    return max(1, int(duration * target_bytes / size_bytes * headroom))
+
+
+def split_failure(exc: Exception, duration: float, gemini: bool) -> bool:
+    """Only explicit completed, size-related or output-limited responses."""
+    if gemini:
+        if isinstance(exc, gemini_transcribe.GeminiTranscriptionError):
+            return (exc.code in ("gemini_max_tokens", "gemini_continuation_required")
+                    or (exc.code == "gemini_empty_response" and duration > 120))
+        from google.genai.errors import ClientError
+        return isinstance(exc, ClientError) and exc.code == 413
+    from openai import APIStatusError
+    return isinstance(exc, APIStatusError) and exc.status_code == 413
+
+
+MAX_FALLBACK_DEPTH = 2
 
 
 @dataclass(frozen=True)
@@ -244,7 +264,7 @@ def render_chunk(
 def prepare_stream_copy_chunks(
     source: Path, duration: float, initial_seconds: int,
     overlap_seconds: int, destination: Path,
-    *, retain_chunks: bool = True,
+    *, retain_chunks: bool = True, target_bytes: int | None = None,
 ) -> list[Chunk]:
     """Preflight every chunk's actual bytes before making any paid API calls.
 
@@ -253,6 +273,7 @@ def prepare_stream_copy_chunks(
     conversion or audio re-encoding.
     """
     seconds = initial_seconds
+    target_bytes = CHUNK_TARGET_BYTES if target_bytes is None else target_bytes
     with tempfile.TemporaryDirectory(prefix="scribeflow-copy-") as directory:
         scratch = Path(directory)
         while True:
@@ -265,7 +286,7 @@ def prepare_stream_copy_chunks(
             for chunk in chunks:
                 path = scratch / f"{chunk.name}{source.suffix.lower()}"
                 render_chunk(source, chunk, path, is_last=chunk.index == len(chunks))
-                if path.stat().st_size > CHUNK_TARGET_BYTES:
+                if path.stat().st_size > target_bytes:
                     oversized = True
                     break
                 if not retain_chunks:
@@ -343,11 +364,14 @@ def transcribe_file(
     if overlap_seconds < 0:
         raise ValueError("겹침 길이는 0초 이상이어야 합니다.")
 
-    direct = info["size_bytes"] <= MAX_UPLOAD_BYTES and (
+    large_gemini = gemini and detail == "plain"
+    max_bytes = gemini_transcribe.MAX_BYTES if large_gemini else MAX_UPLOAD_BYTES
+    target_bytes = gemini_transcribe.TARGET_BYTES if large_gemini else CHUNK_TARGET_BYTES
+    max_seconds = (gemini_transcribe.MAX_SECONDS if large_gemini
+                   else gemini_transcribe.DETAIL_MAX_SECONDS if gemini else None)
+    direct = info["size_bytes"] <= max_bytes and (
         chunk_seconds is None or chunk_seconds >= info["duration_seconds"]
-    )
-    if gemini:
-        direct = direct and info["duration_seconds"] <= gemini_transcribe.MAX_SECONDS
+    ) and (max_seconds is None or info["duration_seconds"] <= max_seconds)
     if not direct and info["audio_tracks"] != 1:
         raise ValueError(
             "분할이 필요한 다중 오디오 트랙 파일은 지원하지 않습니다. "
@@ -376,6 +400,11 @@ def transcribe_file(
     if manifest.exists():
         previous = json.loads(manifest.read_text(encoding="utf-8"))
         chunks = [Chunk(**data) for data in previous.get("chunks", [])]
+        # A larger new limit must not replace a previously paid split plan.
+        # Preserve its original encoding and cached results.
+        if previous.get("encoding") in ("original", "stream-copy"):
+            base_config["encoding"] = previous["encoding"]
+        direct = base_config["encoding"] == "original"
         config = {**base_config, "chunks": [chunk.as_dict() for chunk in chunks]}
         if not chunks or config != previous:
             raise ValueError(
@@ -394,10 +423,12 @@ def transcribe_file(
             )
         else:
             seconds = chunk_seconds if chunk_seconds is not None else auto_chunk_seconds(
-                info["duration_seconds"], info["size_bytes"]
+                info["duration_seconds"], info["size_bytes"],
+                max_bytes=max_bytes, target_bytes=target_bytes,
+                headroom=0.98 if large_gemini else 0.85,
             )
-            if gemini:
-                seconds = min(seconds, gemini_transcribe.MAX_SECONDS - 5)
+            if max_seconds is not None:
+                seconds = min(seconds, max_seconds - (0 if large_gemini else 5))
             # Validate the complete split off to the side before touching the
             # resumable output directory. A crash during preflight cannot leave
             # audio_chunks without a manifest and permanently block retry.
@@ -406,6 +437,7 @@ def transcribe_file(
                 chunks = prepare_stream_copy_chunks(
                     source, info["duration_seconds"], seconds,
                     overlap_seconds, stage, retain_chunks=retain_chunks,
+                    target_bytes=target_bytes,
                 )
                 config = {**base_config, "chunks": [chunk.as_dict() for chunk in chunks]}
                 output.mkdir(parents=True, exist_ok=True)
@@ -419,78 +451,152 @@ def transcribe_file(
     chunk_dir.mkdir(exist_ok=True)
     result_dir.mkdir(exist_ok=True)
 
-    def release_completed_chunk(chunk: Chunk) -> None:
-        """Free audio bytes immediately after a segment text is durable.
+    # Keep the original chunk plan immutable. A journal records only paid
+    # submissions and confirmed subdivisions; successful leaf results survive
+    # local resume. A Cloud Run job's existing uncertain-inference protection
+    # still applies if the whole ephemeral worker is lost.
+    journal_path = output / "attempts.json"
+    journal = json.loads(journal_path.read_text(encoding="utf-8")) if journal_path.exists() else {}
+    # Reserve all additional audio when a split is planned, not just completed
+    # calls. Across this recording extra submitted duration cannot exceed the
+    # original planned duration (including its ordinary overlap).
+    budget = sum(c.duration for c in chunks)
 
-        The original input is never touched. If resume needs a deleted chunk
-        again, render_chunk() can stream-copy it from that original file.
-        """
-        if direct:
-            return
-        chunk_path = chunk_dir / f"{chunk.name}{source.suffix.lower()}"
-        try:
-            chunk_path.unlink(missing_ok=True)
-        except OSError as exc:
-            print(f"주의: 전사 완료 구간 캐시 정리 실패: {exc}", file=sys.stderr)
+    def persist(name, state):
+        journal[name] = state
+        write_text_atomic(journal_path, json.dumps(journal, ensure_ascii=False, indent=2))
+
+    def remaining_budget():
+        reserved = sum(end - start for entry in journal.values()
+                       if entry.get("state") == "split"
+                       for start, end in entry["ranges"])
+        return max(0.0, budget - reserved)
+
+    def release(path):
+        if path != source:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                print(f"주의: 전사 완료 구간 캐시 정리 실패: {exc}", file=sys.stderr)
 
     client = None
-    for chunk in chunks:
-        result_path = result_dir / (chunk.name + ".json")
-        if result_path.exists() or result_path.with_suffix(".txt").exists():
-            release_completed_chunk(chunk)
-            print(f"[{chunk.index}/{len(chunks)}] 기존 전사문 재사용", file=sys.stderr)
-            continue
-        audio_path = (
-            source if direct else chunk_dir / f"{chunk.name}{source.suffix.lower()}"
-        )
-        if not direct and not audio_path.exists():
-            render_chunk(source, chunk, audio_path, is_last=chunk.index == len(chunks))
-        if not (0 < audio_path.stat().st_size <= MAX_UPLOAD_BYTES):
-            raise ValueError(f"{chunk.index}번 오디오 구간 크기가 유효하지 않습니다.")
-        if client is None:
-            if gemini:
-                client = gemini_transcribe.create_client()
+
+    def run_chunk(chunk: Chunk, name: str, depth: int, use_original: bool):
+        nonlocal client
+        result_path = result_dir / (name + ".json")
+        audio_path = source if use_original else chunk_dir / (name + source.suffix.lower())
+        if result_path.exists():
+            release(audio_path)
+            return json.loads(result_path.read_text(encoding="utf-8"))
+        if depth == 0 and result_path.with_suffix(".txt").exists():
+            release(audio_path)
+            return {"text": result_path.with_suffix(".txt").read_text(encoding="utf-8"), "languages": []}
+        state = journal.get(name)
+        if state is not None and state.get("state") != "split":
+            raise RuntimeError("Previous paid request is incomplete or uncertain; inspect the existing result before retrying.")
+        if state is None:
+            if not use_original and not audio_path.exists():
+                render_chunk(source, chunk, audio_path,
+                             is_last=chunk.end >= chunks[-1].end)
+            if not (0 < audio_path.stat().st_size <= max_bytes):
+                raise ValueError(f"{name} audio chunk exceeds the validated upload cap")
+            if max_seconds is not None and chunk.duration > max_seconds:
+                raise ValueError("Existing Gemini chunk exceeds the current duration cap")
+            if client is None:
+                if gemini:
+                    client = gemini_transcribe.create_client()
+                else:
+                    from openai import OpenAI
+                    client = OpenAI(api_key=api_key, max_retries=0)
+            print(f"[{name}] {clock(chunk.start)}~{clock(chunk.end)} transcription request",
+                  file=sys.stderr, flush=True)
+            # Write before the provider call. No automatic replay after an
+            # ambiguous network error, process loss or interrupted cache write.
+            persist(name, {"state": "submitted"})
+            try:
+                if gemini:
+                    text, detected_languages = gemini_transcribe.transcribe_chunk(
+                        client, audio_path, language=language, keywords=keywords,
+                        **({"detail": detail, "chunk_index": chunk.index} if detail != "plain" else {}),
+                    )
+                else:
+                    payload = {"model": model}
+                    if language != "auto":
+                        payload["languages"] = [language]
+                    if keywords:
+                        payload["keywords"] = list(keywords)
+                    if prompt:
+                        payload["prompt"] = prompt
+                    with audio_path.open("rb") as audio:
+                        response = client.audio.transcriptions.create(file=audio, **payload)
+                    text = getattr(response, "text", None)
+                    detected_languages = [
+                        d.get("code") if isinstance(d, dict) else getattr(d, "code", None)
+                        for d in getattr(response, "languages", None) or ()
+                    ]
+            except Exception as exc:
+                # Advanced speaker/word offsets remain segment-local. Keep
+                # their conservative limits and do not silently degrade them.
+                if (detail != "plain" or info["audio_tracks"] != 1
+                        or depth >= MAX_FALLBACK_DEPTH or chunk.duration < 2
+                        or not split_failure(exc, chunk.duration, gemini)
+                        or remaining_budget() + 0.001 < chunk.duration):
+                    raise
+                midpoint = (chunk.start + chunk.end) / 2
+                cut = detect_silence_cut(
+                    source, midpoint, min(45.0, chunk.duration / 4)
+                ) if chunk.duration >= 60 else None
+                if cut is not None and chunk.start < cut < chunk.end:
+                    second_start = cut
+                else:
+                    cut = round(midpoint, 3)
+                    # Use overlap when affordable. If the extra-duration
+                    # budget is tight, a lossless adjoining cut is safer
+                    # than exceeding it or dropping part of the recording.
+                    overlap = min(overlap_seconds, chunk.duration / 8,
+                                  max(0.0, remaining_budget() - chunk.duration))
+                    second_start = round(max(chunk.start, cut - overlap), 3)
+                state = {"state": "split", "ranges": [
+                    [chunk.start, cut], [second_start, chunk.end],
+                ]}
+                persist(name, state)
+                release(audio_path)
+                print(f"[{name}] confirmed provider limit/empty response; subdividing only this range",
+                      file=sys.stderr, flush=True)
             else:
-                from openai import OpenAI
-                # Do not retry an ambiguous paid request.
-                client = OpenAI(api_key=api_key, max_retries=0)
-        print(
-            f"[{chunk.index}/{len(chunks)}] "
-            f"{clock(chunk.start)}~{clock(chunk.end)} 전사 요청",
-            file=sys.stderr, flush=True,
-        )
-        if gemini:
-            if chunk.duration > gemini_transcribe.MAX_SECONDS:
-                raise ValueError("Existing Gemini chunk exceeds the conservative duration cap; do not retry blindly")
-            text, detected_languages = gemini_transcribe.transcribe_chunk(
-                client, audio_path, language=language, keywords=keywords,
-                **({"detail": detail, "chunk_index": chunk.index} if detail != "plain" else {}),
-            )
-        else:
-            payload = {"model": model}
-            if language != "auto":
-                payload["languages"] = [language]
-            if keywords:
-                payload["keywords"] = list(keywords)
-            if prompt:
-                payload["prompt"] = prompt
-            with audio_path.open("rb") as audio:
-                response = client.audio.transcriptions.create(file=audio, **payload)
-            text = getattr(response, "text", None)
-            detected_languages = [
-                detected.get("code") if isinstance(detected, dict) else getattr(detected, "code", None)
-                for detected in getattr(response, "languages", None) or ()
-            ]
-        if not isinstance(text, str):
-            raise RuntimeError("API에서 텍스트 결과를 받지 못했습니다.")
-        detected_languages = [
-            code for code in detected_languages
-            if isinstance(code, str) and re.fullmatch(r"[A-Za-z]+(?:-[A-Za-z0-9]+)*", code)
-        ]
-        # Keep the language result and text in the same atomic cache write.
-        write_text_atomic(result_path, json.dumps(
-            {"text": text.strip(), "languages": detected_languages}, ensure_ascii=False,
-        ))
-        release_completed_chunk(chunk)
+                if not isinstance(text, str):
+                    raise RuntimeError("API에서 텍스트 결과를 받지 못했습니다.")
+                result = {"text": text.strip(), "languages": [
+                    code for code in detected_languages
+                    if isinstance(code, str) and re.fullmatch(r"[A-Za-z]+(?:-[A-Za-z0-9]+)*", code)
+                ]}
+                write_text_atomic(result_path, json.dumps(result, ensure_ascii=False))
+                release(audio_path)
+                return result
+        # Resume an existing split, or execute the newly reserved child ranges.
+        # Persist each successful child before moving to the next one.
+        children = []
+        for number, (start, end) in enumerate(state["ranges"], 1):
+            child = Chunk(chunk.index, start, end)
+            children.append((child, run_chunk(child, f"{name}-{number}", depth + 1, False)))
+        segments = []
+        languages = []
+        for child, result in children:
+            segments.extend(result.get("segments", [
+                {"start": child.start, "end": child.end, "text": result["text"]}
+            ]))
+            languages.extend(result["languages"])
+        result = {"text": "\n".join(r["text"] for _, r in children),
+                  "languages": list(dict.fromkeys(languages)), "segments": segments}
+        write_text_atomic(result_path, json.dumps(result, ensure_ascii=False))
+        release(audio_path)
+        return result
+
+    try:
+        for chunk in chunks:
+            run_chunk(chunk, chunk.name, 0, direct)
+    finally:
+        if gemini and client is not None:
+            client.close()
 
     return output

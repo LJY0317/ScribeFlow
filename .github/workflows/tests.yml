@@ -6,11 +6,6 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      deployed_sha:
-        description: 'Verified deployed commit to keep; leave empty to publish main'
-        required: false
-        type: string
-        default: ''
       publish_candidate:
         description: 'Publish this tested commit as a staging image without deploying it'
         required: false
@@ -27,7 +22,6 @@ concurrency:
 
 jobs:
   unittest:
-    if: github.event_name != 'workflow_dispatch' || inputs.deployed_sha == ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -79,7 +73,7 @@ jobs:
           docker run --rm --entrypoint sh scribeflow:ci -c \
             '! command -v rclone && ffmpeg -version | head -n 1 && python -c "import scribeflow.cloud_entry, scribeflow.cloud_gateway, scribeflow.cloud_worker; print(\"Cloud modules import OK\")"'
       - name: Publish tested image to GitHub Container Registry
-        if: github.event_name == 'workflow_dispatch' && inputs.deployed_sha == '' && (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/drive-mcp-ci' && inputs.publish_candidate))
+        if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/drive-mcp-ci' && inputs.publish_candidate))
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -87,20 +81,3 @@ jobs:
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker tag scribeflow:ci "$image"
           docker push "$image"
-
-  prune:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.deployed_sha != ''
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-      actions: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Remove obsolete release images and expired CI records
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          DEPLOYED_SHA: ${{ inputs.deployed_sha }}
-        run: python3 scripts/prune-ghcr.py
