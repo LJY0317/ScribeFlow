@@ -27,24 +27,26 @@ cd ~/ScribeFlow
 
 로컬 CLI도 동일한 Drive 전사 코드를 사용하며, 음성은 공식 Workspace CLI로 다운로드합니다. 직접 REST 및 rclone fallback은 없습니다. [README의 연결 방법](../README.md)을 참고하세요.
 
-**전환 검증 상태:** 로컬 OAuth 및 실제 MCP 파일 조회·검색·작은 파일 다운로드·MD 생성과 조건부 갱신을 검증했습니다. 공식 MCP는 10 MB 초과 다운로드를 거부합니다. 로컬 공통 전사 코드와 독립적인 원격 시험 Job에서 공식 Workspace CLI로 68,470,744바이트의 음성 다운로드를 검증했습니다. 원격 Worker에도 같은 전송 코드를 연결했지만, 실제 호스트의 승인·전사·저장·복구 및 연결 해제 검증이 완료될 때까지 운영 배포는 교체하지 않습니다.
+**전환 검증 상태:** 로컬 OAuth 및 실제 MCP 파일 조회·검색·작은 파일 다운로드·MD 생성과 조건부 갱신을 검증했습니다. 공식 MCP는 10 MB 초과 다운로드를 거부합니다. 로컬 공통 전사 코드와 독립적인 원격 시험 Job에서 공식 Workspace CLI로 68,470,744바이트의 음성 다운로드를 검증했습니다. 원격 Worker에서도 68,470,744바이트 실제 녹음(44분 45초)의 다운로드, gpt-transcribe 전사 및 동일 폴더 TXT 생성과 원본 불변을 확인했습니다. 상태 조회 시 HTTP 401이 발생했으나 Worker와 파일 저장은 성공했습니다. OAuth 리소스·인증 서버가 동일한 권한 목록을 광고하고 실제 Google 승인 요청도 그 범위를 따르도록 수정했습니다. 최초 401의 원인 및 수정 후 실제 호스트 동작은 아직 검증되지 않았습니다.
 
 ### 원격 대용량 전송 후보 (운영 미활성)
 
-원격 Worker는 공식 gwscli의 별도로 승인한 네이티브 프로필을 사용합니다. Google OAuth 토큰을 CLI 명령 인수나 환경변수에 직접 전달하지 않습니다. Google 공식 MCP는 연결된 계정으로 파일 조회와 전사문 쓰기를 담당하고, CLI는 원본 다운로드에만 사용합니다. 두 인증에서 My Drive 루트 ID와 소유자가 정확히 일치하는 경우에만 전송하며, 원본 ID·ETag·크기를 전후로 확인합니다. **현재 후보는 한 개의 전용 계정 프로필을 공유하는 구성**입니다. 다른 계정의 대용량 전송에는 각각의 별도 네이티브 프로필 설계·검증이 필요합니다.
+원격 Worker는 공식 gwscli의 별도로 승인한 네이티브 프로필을 사용합니다. Google OAuth 토큰을 CLI 명령 인수나 환경변수에 직접 전달하지 않습니다. Google 공식 MCP는 연결된 계정으로 파일 조회와 전사문 쓰기를 담당하고, CLI는 원본 다운로드에만 사용합니다. 두 인증에서 My Drive 루트 ID와 소유자가 정확히 일치하는 경우에만 전송하며, 원본 ID·ETag·크기를 전후로 확인합니다. **각 Google 계정의 검증된 subject ID를 별도 네이티브 프로필에 연결합니다.** 등록되지 않은 계정은 공식 MCP로 10 MB 이하 파일을 계속 처리할 수 있고, 초과 파일은 해당 계정의 CLI 프로필을 등록하기 전에는 유료 전사를 시작하지 않습니다. 기존 허용 계정을 제거하거나 다른 계정의 프로필로 대신 다운로드하지 않습니다.
 
 운영 전 실제 전용 Linux x86_64, 비루트, 단일 컨테이너, 단일 태스크, 재시도 0회, 2700초 Job에서 다음 구성을 검증합니다.
 
-- Gateway와 Worker의 SCRIBEFLOW_REMOTE_TRANSFER=official-cli, Worker의 SCRIBEFLOW_SCRATCH_DIR=/scratch 및 SCRIBEFLOW_GWSCLI_HOME=/profile/native-profile. 운영 전에는 활성화하지 않습니다.
+이미 승인한 전용 버킷과 프로필을 사용하는 설치는 `SCRIBEFLOW_PROFILE_BUCKET`, `SCRIBEFLOW_REMOTE_TRANSFER=official-cli`, `SCRIBEFLOW_GWSCLI_PROFILES`를 명시하면 설치 스크립트에서 동일한 Gateway·Worker 설정, 버킷 범위 권한과 두 마운트를 구성합니다. 기존 서비스의 비호환 전환은 일반 이미지 업데이트나 `--reconfigure`로 덮어쓰지 않습니다. 먼저 같은 세 설정을 지정한 뒤 `python3 scripts/cloud-run-resources.py native-migration-plan`으로 현재 계정 수, 프로필, 버킷 보안과 복구 기준점을 읽기 전용으로 확인합니다. 프로필 수 일치는 실제 계정별 승인까지 증명하지 않습니다. 배포 제한은 유지됩니다.
+
+- Gateway와 Worker 양쪽에 SCRIBEFLOW_REMOTE_TRANSFER=official-cli 및 SCRIBEFLOW_GWSCLI_PROFILES (JSON 객체, 예: `{"GOOGLE_SUBJECT_ID":"native-profile"}`)를 동일하게 설정하고, Worker에는 SCRIBEFLOW_SCRATCH_DIR=/scratch를 설정합니다. JSON의 키는 인증된 Google subject ID, 값은 /profile 아래 해당 계정 전용 디렉터리 이름입니다. 같은 디렉터리를 다른 계정에 지정할 수 없습니다. 기존 단일 HOME 설정은 로컬 CLI에만 사용합니다. 모든 기존 허용 계정의 필요한 처리 범위를 확인한 뒤 운영에 활성화합니다.
 - 전용 비공개 Cloud Storage 버킷을 /profile에 읽기·쓰기로 마운트합니다. 균일한 버킷 수준 접근, 공개 접근 차단, Worker 계정에 해당 버킷만 객체 사용자 권한을 부여합니다. FUSE 마운트 옵션은 uid=999;gid=999;file-mode=600;dir-mode=700;metadata-cache-ttl-secs=0으로 설정합니다. UID/GID는 실제 이미지의 실행 계정과 대조합니다. 오디오나 전사문은 이 버킷에 저장하지 않습니다.
 - [공식 Cloud Run SSH](https://docs.cloud.google.com/run/docs/ssh) 및 [Workspace CLI](https://developers.google.com/workspace/guides/workspace-cli)로 사용자가 직접 동일한 전용 프로필에 로그인합니다. Desktop OAuth 설정은 Secret Manager로 연결하고, 로그인 중에만 별도의 비공개 부트스트랩 서비스를 사용합니다. Worker에서 auth setup/login을 자동 수행하지 않습니다. FUSE는 분산 잠금을 제공하지 않으므로 수동 로그인은 Worker 실행을 모두 중단한 상태에서만 수행합니다.
-- Worker는 기존 Firestore 작업 예약 컬렉션의 고정 프로필 예약을 원자적으로 획득합니다. 프로필 사용이 끝나면 정확한 예약 버전만 해제합니다. 다른 실행이 사용 중이면 유료 전사 전에 중단하며, 이전 실행의 종료가 Cloud Run API에서 확인된 경우에만 경쟁 없이 예약을 회수합니다. 기존 DB 범위 권한과 해당 프로필을 공유하는 Job의 실행 조회 권한(run.executions.get)이 필요합니다. 확인 불가능한 이전 실행의 예약은 임의로 지우지 않습니다.
+- Worker는 기존 Firestore 작업 예약 컬렉션에서 프로필 디렉터리별 예약을 원자적으로 획득합니다. 프로필 사용이 끝나면 정확한 예약 버전만 해제합니다. 다른 실행이 사용 중이면 유료 전사 전에 중단하며, 이전 실행의 종료가 Cloud Run API에서 확인된 경우에만 경쟁 없이 예약을 회수합니다. 기존 DB 범위 권한과 해당 프로필을 공유하는 Job의 실행 조회 권한(run.executions.get)이 필요합니다. 확인 불가능한 이전 실행의 예약은 임의로 지우지 않습니다.
 - [Cloud Run 임시 디스크](https://docs.cloud.google.com/run/docs/configuring/jobs/ephemeral-disk)를 /scratch에 마운트합니다. 2 GiB 메모리를 유지하며, 고정 256 MiB 원본 상한 대신 실제 ext4 디스크에서 원본 크기의 두 배와 128 MiB 여유분을 확인합니다. 10 GiB 디스크·512 MiB 메모리 환경에서 768 MiB 합성 데이터 쓰기·읽기 및 SHA-256 검증을 완료했습니다. 원본·분할 파일·캐시는 비공개 작업 디렉터리에서 종료 시 제거합니다.
 - 공식 Linux CLI는 작업 전용 임시 경로에 내려받고 검토된 크기와 SHA-256을 검증한 후 실행합니다. 공개 이미지에는 Google 바이너리를 재배포하지 않습니다. 가변 공식 URL의 릴리스가 바뀌면 검증 실패로 중단합니다. 안정적인 업데이트 정책 및 공식 버전 고정 배포 경로는 운영 전 확인할 사항입니다.
 
-운영 전 필수 확인: 실제 Worker의 MCP 및 CLI 계정 일치·대용량 다운로드, 인증 갱신, Google 승인 전달 및 실제 전사문 저장·복구, 사용자 연결 해제 시 프로필·임시 기록 삭제, 비용 및 기존 서비스 회귀 검증, 운영 전환 및 롤백. 실패 시 기존 운영 버전을 유지하며 rclone/직접 Drive REST로 자동 복귀하지 않습니다.
+운영 전 필수 확인: 실제 운영 호스트의 OAuth 유지와 상태 조회, 기존 허용 계정별 프로필 구성 및 동일 프로필의 동시 실행 방지, Google 승인 전달 및 전사문 저장 복구, 연결 해제 시 권한 및 데이터 정리, 기존 서비스 회귀 검증과 롤백. 별도 시험 환경을 추가하지 않고 기존 운영 URL을 유지하는 전환을 우선합니다. 이미 성공한 유료 전사 요청은 반복하지 않습니다. 실패 시 기존 운영 버전을 유지하며 rclone/직접 Drive REST로 자동 복귀하지 않습니다.
 
-실사용 전송 검증은 별도 임시 Gateway와 scribeflow-transfer-probe Job을 사용합니다. 시험 예약·결과·프로필 잠금은 임시 scribeflow-probe 데이터베이스로 격리하며, 시험 서비스 계정에 운영 OAuth 데이터베이스 접근 권한을 주지 않습니다. 시험 Job과 운영 Job은 동일 프로필로 동시에 활성화하지 않습니다. 실제 전사·저장 시험으로 전환할 때는 같은 시험 Gateway/Job을 재사용하고 양쪽에 SCRIBEFLOW_FIRESTORE_DATABASE=scribeflow-probe를 지정해 OAuth와 작업 기록도 시험 DB에 유지합니다. 상태 조회에는 Job 조회 권한 외에 프로젝트 범위 run.operations.get이 필요합니다. 시험 계정에는 해당 권한만 임시 부여하고 시험 종료 후 회수합니다. 양쪽의 SCRIBEFLOW_PROBE_ONLY=true 및 SCRIBEFLOW_REMOTE_TRANSFER=official-cli 설정이 필요합니다. 시험 Gateway는 한 계정의 drive.readonly 권한만 받고 OAuth 기록을 메모리에 유지합니다. 시험 Job에는 OpenAI 키를 연결하지 않고 전사·저장 도구를 노출하지 않습니다. 시험 종료 후 임시 자원 및 시험 영수증을 정리합니다. 검증용 CI 브랜치의 수동 실행에서만 publish_candidate를 선택할 수 있으며 운영 배포는 실행하지 않습니다.
+완료된 원격 전송·전사 검증에 사용한 시험 전용 서버, Job, 데이터베이스, 키 및 실행 코드는 제거했습니다. 기존 운영 URL과 계정별 CLI 프로필을 재사용합니다. 운영에 필요한 프로필 버킷과 OAuth 클라이언트는 이름에 시험 표시가 있어도 삭제하지 않습니다. 검증 브랜치의 수동 CI는 운영 배포 없이 이미지를 게시할 수 있습니다.
 
 ## 3. OpenAI API 키 등록
 

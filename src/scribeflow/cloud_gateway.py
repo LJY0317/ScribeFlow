@@ -11,16 +11,15 @@ import os
 from typing import Literal
 from fastmcp import Context
 
-from .cloud_dedup import DeduplicatingCloudRunJobs, FirestoreJobClaims, configured_database
+from .cloud_dedup import DeduplicatingCloudRunJobs, FirestoreJobClaims, DATABASE
 from .cloud_run import _FILE_ID, CloudRunJobs, CloudRunTarget
-from .cloud_transfer import remote_transfer_enabled
+from .cloud_transfer import configured_native_profiles
 from .cloud_publication import CloudPublicationStore, approval_prompt, approval_reply, resume_publication
 from .drive_mcp import DriveApprovalChallenge, DriveMCP, PROTOCOL_VERSION
 from mcp.types import InputRequiredResult
 from .engine import SUPPORTED_AUDIO_SUFFIXES
 from .linked_drive import (
     DRIVE_SCOPE,
-    DRIVE_READONLY_SCOPE,
     MIN_TOKEN_SECONDS,
     DriveCredential,
     check_file,
@@ -104,7 +103,7 @@ def _oauth_store(project: str):
             return data
 
     store = FirestoreStore(
-        project=project, database=configured_database(), default_collection="scribeflow_oauth",
+        project=project, database=DATABASE, default_collection="scribeflow_oauth",
         key_sanitization_strategy=FirestoreV1KeySanitizationStrategy(),
         collection_sanitization_strategy=FirestoreV1CollectionSanitizationStrategy(),
     )
@@ -153,30 +152,24 @@ def create_server():
     fernet_key = base64.urlsafe_b64encode(
         hashlib.sha256(b"scribeflow-storage-v1:" + material).digest()
     )
-    probe_only = os.environ.get("SCRIBEFLOW_PROBE_ONLY") == "true"
-    if probe_only:
-        # Temporary test service; never put staging grants into the live OAuth store.
-        from key_value.aio.stores.memory import MemoryStore
-        if (os.environ.get("SCRIBEFLOW_JOB") != "scribeflow-transfer-probe"
-                or not remote_transfer_enabled() or additional.strip()):
-            raise ValueError("A probe requires a dedicated job and exactly one allowed account")
-        oauth_store = MemoryStore()
-    else:
-        oauth_store = _oauth_store(os.environ["GOOGLE_CLOUD_PROJECT"])
+    oauth_store = _oauth_store(os.environ["GOOGLE_CLOUD_PROJECT"])
     store = FernetEncryptionWrapper(
         key_value=_isolate_oauth_store(oauth_store, client_id, origin),
         fernet=Fernet(fernet_key),
     )
-    required_scopes = ["openid", _GOOGLE_EMAIL, DRIVE_READONLY_SCOPE if probe_only else DRIVE_SCOPE]
-    valid_scopes = [*required_scopes, _GOOGLE_PROFILE]
+    # Keep discovery, client registration and the actual Google authorization
+    # aligned. Previously the upstream URL requested profile even when the
+    # client registered only the advertised required scopes; a later OAuth
+    # challenge could request the granted profile scope from that registration.
+    required_scopes = ["openid", _GOOGLE_EMAIL, _GOOGLE_PROFILE,
+                       DRIVE_SCOPE]
     auth = GoogleProvider(
         client_id=client_id,
         client_secret=client_secret,
         base_url=origin,
         required_scopes=required_scopes,
-        valid_scopes=valid_scopes,
-        extra_authorize_params={"scope": " ".join(valid_scopes), "prompt": "consent select_account",
-                                **({"include_granted_scopes": "false"} if probe_only else {})},
+        valid_scopes=required_scopes,
+        extra_authorize_params={"prompt": "consent select_account"},
         token_expiry_threshold_seconds=MIN_TOKEN_SECONDS,
         jwt_signing_key=jwt_key,
         client_storage=store,
@@ -191,14 +184,14 @@ def create_server():
     )
     backend = DeduplicatingCloudRunJobs(
         jobs, FirestoreJobClaims(os.environ["GOOGLE_CLOUD_PROJECT"], jobs.session),
-        **({"claim_namespace": "transfer-probe"} if probe_only else {}),
     )
-    # Keep the existing direct-MCP limit until a dedicated staging Job has
-    # passed real authentication and transfer validation. Enable both together.
-    transfer_options = {"max_audio_bytes": None} if remote_transfer_enabled() else {}
+    # Only an explicitly enrolled account can request native large-file transfer.
+    # The Worker independently selects the same profile by verified subject.
+    native_profiles = configured_native_profiles()
 
-    def credential_for(token):
-        return DriveCredential.from_connection(token, read_only=True) if probe_only else DriveCredential.from_connection(token)
+    def transfer_options(token):
+        return {"max_audio_bytes": None} if str(token.claims["sub"]) in native_profiles else {}
+
     # Cloud Run scales to zero. The SDK's default process-local state key
     # would reject an approval returned after a cold start. Derive a distinct
     # key from the existing stable OAuth seed; do not add another secret.
@@ -235,19 +228,23 @@ def create_server():
         include_shared_drives=false for the personal and directly shared file view.
         """
         return await asyncio.to_thread(search_files,
-            credential_for(_require_owner(emails)), name, page_token, drive_id,
+            DriveCredential.from_connection(_require_owner(emails)), name, page_token, drive_id,
             include_shared_drives=include_shared_drives,
         )
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
     async def list_google_shared_drives(page_token: str = "") -> dict:
         """List the shared drives this account can browse individually if global search is incomplete."""
-        return await asyncio.to_thread(list_shared_drives, credential_for(_require_owner(emails)), page_token)
+        return await asyncio.to_thread(list_shared_drives, DriveCredential.from_connection(_require_owner(emails)), page_token)
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
     async def check_drive_file(file_id: str) -> dict:
         """Check Google MCP metadata eligibility and output folder permissions without downloading or transcribing."""
-        return await asyncio.to_thread(check_file, credential_for(_require_owner(emails)), file_id, **transfer_options)
+        token = _require_owner(emails)
+        result = await asyncio.to_thread(check_file, DriveCredential.from_connection(token), file_id, **transfer_options(token))
+        if native_profiles and result.get("download_blocker") == "mcp_size_limit":
+            result["download_blocker"] = "native_profile_required"
+        return result
 
     async def start(file_id, keywords, prompt, retry, language, *, replace_existing=False, transcript_file_id="", output_format="txt"):
         token = _require_owner(emails)
@@ -258,10 +255,12 @@ def create_server():
             options["transcript_file_id"] = transcript_file_id
         if not _FILE_ID.fullmatch(file_id):
             raise ValueError("A valid Google Drive file ID is required")
-        credential = credential_for(token)
-        file = await asyncio.to_thread(check_file, credential, file_id, **transfer_options)
+        credential = DriveCredential.from_connection(token)
+        file = await asyncio.to_thread(check_file, credential, file_id, **transfer_options(token))
         if file.get("download_blocker") == "mcp_size_limit":
-            raise ValueError("Google Drive MCP direct download is limited to 10 MB; large-file transfer is not yet validated")
+            if native_profiles:
+                raise ValueError("This connected Google account needs its own native Workspace CLI profile for recordings larger than 10 MB")
+            raise ValueError("Google Drive MCP direct download is limited to 10 MB; configure a native Workspace CLI profile")
         if file.get("download_blocker") == "cloud_input_size_limit":
             raise ValueError("Recording exceeds the configured Cloud Run input size limit")
         if not file["can_download"]:
@@ -274,19 +273,6 @@ def create_server():
             **({"output_format": output_format} if output_format != "txt" else {}),
             **({"replace_existing": True} if replace_existing else {}), **options,
         )
-
-    if probe_only:
-        @server.tool(description="Verify the official CLI download of one selected recording. No model calls, transcript writes or Drive changes. Cloud Run usage may incur a small charge.",
-                     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
-        async def verify_drive_download(file_id: str) -> dict:
-            return await start(file_id, None, "", False, "auto")
-
-        @server.tool(description="Read the result of an existing download verification without starting another job.",
-                     annotations=ToolAnnotations(readOnlyHint=True))
-        def get_download_status(operation: str) -> dict:
-            return backend.status(operation, owner=str(_require_owner(emails).claims["sub"]))
-
-        return server
 
     @server.tool(
         description=(

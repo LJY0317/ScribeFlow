@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -63,15 +64,27 @@ class CloudWorkerTests(unittest.TestCase):
 
     def test_remote_transfer_is_explicit_and_uses_bound_job_credential(self):
         credential = object()
-        with patch.dict(os.environ, {**self.env, "SCRIBEFLOW_REMOTE_TRANSFER": "official-cli"}, clear=True), \
+        with patch.dict(os.environ, {**self.env, "SCRIBEFLOW_REMOTE_TRANSFER": "official-cli",
+                                     "SCRIBEFLOW_GWSCLI_PROFILES": '{"google-user":"native-profile"}'}, clear=True), \
              patch("scribeflow.cloud_worker.DriveCredential.open", return_value=credential), \
              patch("scribeflow.cloud_worker.CloudWorkspaceTransfer") as transfer, \
              patch("scribeflow.cloud_worker.transcribe_drive", return_value={"ok": True}) as transcribe:
             self.assertTrue(run_job()["ok"])
             private = transcribe.call_args.args[2]
-            transfer.assert_called_once_with(credential, self.audio_id, private)
+            transfer.assert_called_once_with(credential, self.audio_id, private, Path("/profile/native-profile"))
             self.assertIs(transcribe.call_args.kwargs["binary_transfer"], transfer.return_value)
             self.assertFalse(private.exists())
+
+    def test_unenrolled_account_uses_only_its_own_direct_mcp_grant(self):
+        credential = object()
+        with patch.dict(os.environ, {**self.env, "SCRIBEFLOW_REMOTE_TRANSFER": "official-cli",
+                                     "SCRIBEFLOW_GWSCLI_PROFILES": '{"other-user":"native-profile"}'}, clear=True), \
+             patch("scribeflow.cloud_worker.DriveCredential.open", return_value=credential), \
+             patch("scribeflow.cloud_worker.CloudWorkspaceTransfer") as transfer, \
+             patch("scribeflow.cloud_worker.transcribe_drive", return_value={"ok": True}) as transcribe:
+            self.assertTrue(run_job()["ok"])
+            transfer.assert_not_called()
+            self.assertNotIn("binary_transfer", transcribe.call_args.kwargs)
 
     def test_result_record_failure_does_not_invalidate_saved_transcript(self):
         file_id = "text_" + "a" * 25
@@ -81,26 +94,6 @@ class CloudWorkerTests(unittest.TestCase):
             self.assertEqual(main(), 0)
         self.assertEqual(publish.call_args.args[0]["transcript_file_id"], file_id)
 
-    def test_download_only_probe_never_calls_inference(self):
-        from scribeflow.cloud_worker import _result_summary
-        env = {**self.env, "SCRIBEFLOW_PROBE_ONLY": "true", "SCRIBEFLOW_REMOTE_TRANSFER": "official-cli",
-               "CLOUD_RUN_JOB": "scribeflow-transfer-probe"}
-        env.pop("OPENAI_API_KEY")
-        expected = {"ok": True, "status": "download_verified", "size_bytes": 68470744, "sha256": "a" * 64,
-                    "seconds": 3.0, "source_unchanged": True}
-        with patch.dict(os.environ, env, clear=True), \
-             patch("scribeflow.cloud_worker.DriveCredential.open", return_value=object()), \
-             patch("scribeflow.cloud_worker._verify_download", return_value=expected) as verify, \
-             patch("scribeflow.cloud_worker.transcribe_drive") as transcribe:
-            self.assertEqual(run_job(), expected)
-            verify.assert_called_once()
-            transcribe.assert_not_called()
-            self.assertFalse(verify.call_args.args[2].exists())
-            self.assertEqual(_result_summary(expected)["size_bytes"], expected["size_bytes"])
-            os.environ["OPENAI_API_KEY"] = "synthetic"
-            with self.assertRaises(ValueError):
-                run_job()
-            verify.assert_called_once()
 
 
 if __name__ == "__main__":

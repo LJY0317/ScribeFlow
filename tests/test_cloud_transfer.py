@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import json
 import os
 import subprocess
 import tempfile
@@ -13,7 +14,7 @@ from unittest.mock import Mock, patch
 from contextlib import nullcontext
 
 from scribeflow.cloud_transfer import (CLI_URL, CloudWorkspaceTransfer,
-    _install_cli, _require_isolated_job, remote_transfer_enabled, _profile_claim,
+    _install_cli, _require_isolated_job, remote_transfer_enabled, configured_native_profiles, _profile_claim,
     _completed_execution, PROFILE_CLAIM)
 from scribeflow.drive_transfer import DriveTransferError
 
@@ -26,9 +27,6 @@ class CloudTransferTests(unittest.TestCase):
         self.private.mkdir()
         self.profile = self.private.parent / "native-profile"
         self.profile.mkdir()
-        config = patch.dict(os.environ, {"SCRIBEFLOW_GWSCLI_HOME": str(self.profile)})
-        config.start()
-        self.addCleanup(config.stop)
         self.credential = SimpleNamespace(access_token="synthetic-token-not-a-real-secret", expires_at=time.time() + 3600)
         self.file_id = "recording_" + "a" * 25
         self.root = {"id": "root-a", "owner": "owner@example.test"}
@@ -84,7 +82,7 @@ class CloudTransferTests(unittest.TestCase):
 
     def test_full_shared_download_only_uses_synthetic_credential_and_exact_source(self):
         with patch("scribeflow.cloud_transfer._require_isolated_job"), patch("scribeflow.cloud_transfer._lock_native_profile", return_value=nullcontext()) as lock, patch("resource.setrlimit"), patch("scribeflow.cloud_transfer._install_cli") as install, patch("scribeflow.cloud_transfer.check_source_capacity") as capacity:
-            transfer = CloudWorkspaceTransfer(self.credential, self.file_id, self.private)
+            transfer = CloudWorkspaceTransfer(self.credential, self.file_id, self.private, self.profile)
             def fake_install(path):
                 path.touch(mode=0o500)
             install.side_effect = fake_install
@@ -127,7 +125,7 @@ class CloudTransferTests(unittest.TestCase):
 
     def test_invalid_binding_and_oversized_file_never_install_or_invoke_cli(self):
         with patch("scribeflow.cloud_transfer._require_isolated_job"), patch("scribeflow.cloud_transfer._install_cli") as install, patch("scribeflow.cloud_transfer.check_source_capacity", side_effect=DriveTransferError("Insufficient disk space")) as capacity:
-            transfer = CloudWorkspaceTransfer(self.credential, self.file_id, self.private)
+            transfer = CloudWorkspaceTransfer(self.credential, self.file_id, self.private, self.profile)
             for drive, record in ((Mock(credential=object()), self.record),
                                   (self.drive, {**self.record, "id": "another-file"}),
                                   (self.drive, {**self.record, "fileSize": str(8 * 1024**3)})):
@@ -138,7 +136,7 @@ class CloudTransferTests(unittest.TestCase):
 
     def test_cli_timeout_is_content_free(self):
         with patch("scribeflow.cloud_transfer._require_isolated_job"):
-            transfer = CloudWorkspaceTransfer(self.credential, self.file_id, self.private)
+            transfer = CloudWorkspaceTransfer(self.credential, self.file_id, self.private, self.profile)
             transfer.executable.touch(mode=0o500)
             with patch("subprocess.run", side_effect=subprocess.TimeoutExpired([self.credential.access_token], 45)):
                 with self.assertRaises(DriveTransferError) as failure:
@@ -149,9 +147,24 @@ class CloudTransferTests(unittest.TestCase):
     def test_missing_or_job_local_profile_is_rejected(self):
         with patch("scribeflow.cloud_transfer._require_isolated_job"):
             for value in ("", "relative", str(self.private), str(self.private / "missing")):
-                with self.subTest(value=value), patch.dict(os.environ, {"SCRIBEFLOW_GWSCLI_HOME": value}):
+                with self.subTest(value=value):
                     with self.assertRaises(DriveTransferError):
-                        CloudWorkspaceTransfer(self.credential, self.file_id, self.private)
+                        CloudWorkspaceTransfer(self.credential, self.file_id, self.private, Path(value))
+
+    def test_enrolled_profiles_are_distinct_and_cannot_escape_the_mount(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(configured_native_profiles(), {})
+        env = {"SCRIBEFLOW_REMOTE_TRANSFER": "official-cli"}
+        entries = {"owner-a": "native-profile", "owner-b": "other-profile"}
+        with patch.dict(os.environ, {**env, "SCRIBEFLOW_GWSCLI_PROFILES": json.dumps(entries)}, clear=True):
+            self.assertEqual(configured_native_profiles(), {
+                "owner-a": Path("/profile/native-profile"), "owner-b": Path("/profile/other-profile")})
+            self.assertIsNone(configured_native_profiles().get("owner-c"))
+        for bad in ("", "{}", "[]", '{"a":"../other"}', '{"a":"/outside"}',
+                    '{"a":"same","b":"same"}', '{"bad/subject":"native-profile"}'):
+            with self.subTest(bad=bad), patch.dict(os.environ, {**env, "SCRIBEFLOW_GWSCLI_PROFILES": bad}, clear=True):
+                with self.assertRaises(ValueError):
+                    configured_native_profiles()
 
 
 class ProfileClaimTests(unittest.TestCase):

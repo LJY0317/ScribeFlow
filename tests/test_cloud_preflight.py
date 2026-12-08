@@ -209,6 +209,34 @@ esac
         self.assertIn("--region=asia-northeast3", calls[0])
         self.assertIn("differs from the existing Gateway target", result.stderr)
 
+    def test_native_profile_preflight_reads_only_the_selected_private_bucket(self):
+        with patch.dict(os.environ, {
+                "GCP_PROJECT": "example-project",
+                "SCRIBEFLOW_PROFILE_BUCKET": "example-profile",
+                "SCRIBEFLOW_REMOTE_TRANSFER": "official-cli",
+                "SCRIBEFLOW_GWSCLI_PROFILES": '{"owner-a":"native-profile"}',
+        }):
+            spec = importlib.util.spec_from_file_location("resources", SCRIPTS / "cloud-run-resources.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            good = {"name": "example-profile", "uniform_bucket_level_access": True,
+                    "public_access_prevention": "enforced"}
+            with patch.object(module, "query", side_effect=[[{"name": "example-profile"}], good]) as query:
+                self.assertEqual(module.native_profile_config(), {"owner-a": Path("/profile/native-profile")})
+                self.assertEqual([call.args for call in query.call_args_list], [
+                    ("storage", "buckets", "list"),
+                    ("storage", "buckets", "describe", "gs://example-profile"),
+                ])
+            for metadata in ({**good, "public_access_prevention": "inherited"},
+                             {**good, "uniform_bucket_level_access": False}):
+                with patch.object(module, "query", side_effect=[[{"name": "example-profile"}], metadata]):
+                    with self.assertRaises(SystemExit):
+                        module.native_profile_config()
+            with patch.object(module, "query", return_value=[]) as query:
+                with self.assertRaises(SystemExit):
+                    module.native_profile_config()
+                query.assert_called_once_with("storage", "buckets", "list")
+
     def test_prune_preserves_current_tagged_and_recent_resources(self):
         from datetime import datetime, timedelta, timezone
         with patch.dict(os.environ, {"GCP_PROJECT": "example-project"}):

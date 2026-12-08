@@ -14,7 +14,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
@@ -62,30 +61,19 @@ def _recorded_operation(document: dict) -> str:
     return document.get("fields", {}).get("operation", {}).get("stringValue", "")
 
 
-def configured_database() -> str:
-    """Use the same configured database for OAuth, claims, and publications."""
-    if os.environ.get("SCRIBEFLOW_PROBE_ONLY") == "true":
-        return "scribeflow-probe"
-    database = os.environ.get("SCRIBEFLOW_FIRESTORE_DATABASE", "scribeflow-oauth")
-    if not re.fullmatch(r"[a-z][a-z0-9-]{2,62}", database):
-        raise ValueError("Invalid ScribeFlow Firestore database")
-    return database
+DATABASE = "scribeflow-oauth"
 
 
 class FirestoreJobClaims:
     """Small Firestore REST adapter, using existing google-auth credentials."""
 
     def __init__(
-        self, project: str, session: Any, database: str | None = None,
+        self, project: str, session: Any,
     ) -> None:
         self.session = session
-        # Probe-only services use a separate database and database-scoped IAM.
-        # They must not be granted access to the production OAuth records.
-        if database is None:
-            database = configured_database()
         self.documents_url = (
             f"https://firestore.googleapis.com/v1/projects/{project}/"
-            f"databases/{database}/documents"
+            f"databases/{DATABASE}/documents"
         )
         self.collection_url = f"{self.documents_url}/{COLLECTION}"
 
@@ -209,12 +197,11 @@ class DeduplicatingCloudRunJobs:
 
     def __init__(
         self, backend: CloudRunJobs, claims: FirestoreJobClaims,
-        clock: Any = time.time, *, claim_namespace: str = "",
+        clock: Any = time.time,
     ) -> None:
         self.backend = backend
         self.claims = claims
         self.clock = clock
-        self.claim_namespace = claim_namespace
 
     def status(self, operation: str, *, owner: str) -> dict:
         if not owner:
@@ -328,8 +315,7 @@ class DeduplicatingCloudRunJobs:
                 transcript_file_id, output_format,
             )
 
-        claim_id = f"{self.claim_namespace}:{file_id}" if self.claim_namespace else file_id
-        key = hashlib.sha256(claim_id.encode("utf-8")).hexdigest()
+        key = hashlib.sha256(file_id.encode("utf-8")).hexdigest()
         ownership = {"owner": owner, "output_format": output_format}
         for _ in range(4):
             now = int(self.clock())

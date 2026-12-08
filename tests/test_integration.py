@@ -274,7 +274,8 @@ class DriveByteLimitContractTests(unittest.TestCase):
                 env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(Path.home()),
                        "SCRIBEFLOW_SOURCE_FILE_ID": drive.source_id, "SCRIBEFLOW_LINKED_DRIVE_ENVELOPE": "synthetic",
                        "SCRIBEFLOW_REQUEST_OWNER": "synthetic-owner", "OPENAI_API_KEY": "synthetic",
-                       "SCRIBEFLOW_REMOTE_TRANSFER": "official-cli"}
+                        "SCRIBEFLOW_REMOTE_TRANSFER": "official-cli",
+                       "SCRIBEFLOW_GWSCLI_PROFILES": '{"synthetic-owner":"native-profile"}'}
                 credential = DriveCredential("synthetic", 0)
                 with patch.dict(os.environ, env, clear=True), \
                      patch("scribeflow.cloud_worker.DriveCredential.open", return_value=credential), \

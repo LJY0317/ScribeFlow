@@ -110,6 +110,56 @@ def rollout_plan(expected=None):
     print("Read-only preflight only. Registry availability and actual rollback remain to be verified.")
 
 
+def native_profile_config():
+    """Validate the operator-selected, existing private profile store."""
+    bucket = os.environ.get("SCRIBEFLOW_PROFILE_BUCKET", "")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]", bucket):
+        sys.exit("Set SCRIBEFLOW_PROFILE_BUCKET to the dedicated existing profile bucket name.")
+    # Reuse the runtime parser, without importing or opening credential files.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from scribeflow.cloud_transfer import configured_native_profiles
+    try:
+        if os.environ.get("SCRIBEFLOW_REMOTE_TRANSFER") != "official-cli":
+            raise ValueError
+        profiles = configured_native_profiles()
+    except ValueError:
+        sys.exit("Set SCRIBEFLOW_REMOTE_TRANSFER=official-cli and a valid SCRIBEFLOW_GWSCLI_PROFILES mapping.")
+    if not profiles:
+        sys.exit("At least one authorized native CLI profile is required.")
+    owned = query("storage", "buckets", "list")
+    if not any(b.get("name") == bucket for b in owned):
+        sys.exit("Profile bucket must belong to the selected Cloud project.")
+    metadata = query("storage", "buckets", "describe", "gs://" + bucket)
+    if (metadata.get("name") != bucket
+            or metadata.get("uniform_bucket_level_access") is not True
+            or metadata.get("public_access_prevention") != "enforced"):
+        sys.exit("Profile bucket must enforce uniform access and public access prevention.")
+    print(f"Private profile bucket: {bucket}")
+    print(f"Configured native profile count: {len(profiles)}")
+    print("No credentials or profile contents read.")
+    return profiles
+
+
+def native_migration_plan():
+    """Read-only prerequisite check for an explicit incompatible upgrade."""
+    profiles = native_profile_config()
+    service, worker_region, job, image = selected_target()
+    container = service["spec"]["template"]["spec"]["containers"][0]
+    env = {v["name"]: v.get("value", "") for v in container.get("env", [])}
+    additional = len(set(env.get("SCRIBEFLOW_GOOGLE_ADDITIONAL_EMAILS", "").split()))
+    print(f"Existing allowed accounts: {1 + additional}; enrolled profile count: {len(profiles)}")
+    if len(profiles) < 1 + additional:
+        print("Existing account coverage is incomplete: large files need a separately authorized profile for each account.")
+    worker = query("run", "jobs", "describe", job, f"--region={worker_region}")
+    spec = worker["spec"]["template"]["spec"]["template"]["spec"]
+    print("Existing Worker volume count:", len(spec.get("volumes", [])))
+    rollout_plan()
+    print("Migration settings: existing /profile bucket mount, 10 GiB /scratch,")
+    print("matching native profile maps, scoped bucket objectUser and Job run.viewer.")
+    print("Preserve the existing MCP URL and OAuth seed; use the reviewed agent OAuth client.")
+    print("No service, job, IAM or credential changes made.")
+
+
 def inventory():
     # All regions: uninstall must find leftover jobs even after a Gateway is gone.
     routes = set()
@@ -245,6 +295,10 @@ if __name__ == "__main__":
         rollout_plan()
     elif len(sys.argv) == 6 and sys.argv[1] == "rollout-check":
         rollout_plan(sys.argv[2:])
+    elif sys.argv[1:] == ["native-profile-config"]:
+        native_profile_config()
+    elif sys.argv[1:] == ["native-migration-plan"]:
+        native_migration_plan()
     elif sys.argv[1:] == ["inventory"]:
         inventory()
     elif sys.argv[1:] == ["retention"]:
@@ -254,4 +308,4 @@ if __name__ == "__main__":
     elif sys.argv[1:] in (["prune"], ["prune", "--apply"]):
         prune("--apply" in sys.argv)
     else:
-        sys.exit("Usage: cloud-run-resources.py release-gate|target|rollout-plan|rollout-check GATEWAY_REGION WORKER_REGION JOB IMAGE|inventory|retention|require-idle-worker REGION JOB|prune [--apply]")
+        sys.exit("Usage: cloud-run-resources.py release-gate|target|rollout-plan|rollout-check GATEWAY_REGION WORKER_REGION JOB IMAGE|native-profile-config|native-migration-plan|inventory|retention|require-idle-worker REGION JOB|prune [--apply]")

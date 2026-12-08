@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import hashlib
+import json
 import logging
 import os
 import platform
@@ -36,6 +37,30 @@ def remote_transfer_enabled() -> bool:
     if value not in ("", "official-cli"):
         raise ValueError("Invalid remote transfer configuration")
     return value == "official-cli"
+
+
+def configured_native_profiles() -> dict[str, Path]:
+    """Bind each explicitly enrolled Google subject to its own private profile.
+
+    Only an operator-specified directory below the dedicated profile mount is
+    accepted. Unenrolled accounts retain official direct-MCP downloads.
+    Never select or inspect another account's native profile.
+    """
+    if not remote_transfer_enabled():
+        return {}
+    try:
+        entries = json.loads(os.environ["SCRIBEFLOW_GWSCLI_PROFILES"])
+        if (not isinstance(entries, dict) or not entries
+                or any(not isinstance(subject, str)
+                       or not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", subject)
+                       or not isinstance(directory, str)
+                       or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", directory)
+                       for subject, directory in entries.items())
+                or len(set(entries.values())) != len(entries)):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("Configure distinct native CLI profiles for the enrolled Google accounts") from None
+    return {subject: Path("/profile") / directory for subject, directory in entries.items()}
 
 
 def _require_isolated_job() -> None:
@@ -95,23 +120,23 @@ def _completed_execution(session, execution: str, project: str) -> bool:
 
 
 @contextmanager
-def _profile_claim(claims, session, execution: str, project: str):
+def _profile_claim(claims, session, execution: str, project: str, key: str = PROFILE_CLAIM):
     """Use Firestore CAS; reclaim only a demonstrably terminal execution."""
     now = int(time.time())
-    claim = claims.create(PROFILE_CLAIM, now, owner=execution)
+    claim = claims.create(key, now, owner=execution)
     if claim is None:
-        previous = claims.read(PROFILE_CLAIM)
+        previous = claims.read(key)
         if previous:
             holder = previous.get("fields", {}).get("owner", {}).get("stringValue", "")
             if holder != execution and _completed_execution(session, holder, project):
-                claim = claims.reset(PROFILE_CLAIM, previous, now, owner=execution)
+                claim = claims.reset(key, previous, now, owner=execution)
     if claim is None:
         raise DriveTransferError("Native Workspace CLI profile is busy; retry after the other transfer finishes")
     try:
         yield
     finally:
         try:
-            claims.delete(PROFILE_CLAIM, claim)
+            claims.delete(key, claim)
         except Exception as exc:
             # Do not lose a verified transfer or obscure its original error.
             # The next execution can reclaim the exact lock after this Job ends.
@@ -119,7 +144,7 @@ def _profile_claim(claims, session, execution: str, project: str):
 
 
 @contextmanager
-def _lock_native_profile():
+def _lock_native_profile(profile: Path):
     from google.auth import default
     from google.auth.transport.requests import AuthorizedSession
 
@@ -127,19 +152,18 @@ def _lock_native_profile():
     project = os.environ["GOOGLE_CLOUD_PROJECT"]
     credentials, _ = default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
     with AuthorizedSession(credentials) as session:
-        with _profile_claim(FirestoreJobClaims(project, session), session, execution, project):
+        key = PROFILE_CLAIM + "_" + hashlib.sha256(str(profile).encode()).hexdigest()
+        with _profile_claim(FirestoreJobClaims(project, session), session, execution, project, key):
             yield
 
 
 class CloudWorkspaceTransfer(LocalWorkspaceTransfer):
-    def __init__(self, credential, file_id: str, private: Path):
+    def __init__(self, credential, file_id: str, private: Path, profile: Path):
         _require_isolated_job()
         self.credential = credential
         self.file_id = file_id
         self.private = private.resolve()
-        configured = os.environ.get("SCRIBEFLOW_GWSCLI_HOME", "")
-        profile = Path(configured)
-        if not configured or not profile.is_absolute() or not profile.is_dir():
+        if not profile.is_absolute() or not profile.is_dir() or profile.resolve() != profile:
             raise DriveTransferError("Configure the existing private native Workspace CLI profile mount")
         profile = profile.resolve()
         if profile.is_relative_to(self.private) or self.private.is_relative_to(profile):
@@ -181,5 +205,5 @@ class CloudWorkspaceTransfer(LocalWorkspaceTransfer):
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
             _install_cli(self.executable)
             self._installed = True
-        with _lock_native_profile():
+        with _lock_native_profile(self.profile):
             return super().download(drive, record, destination)

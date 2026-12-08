@@ -48,16 +48,14 @@ class CloudGatewayTests(unittest.TestCase):
             self.assertNotIn("delete_at", adapter.dump_dict(ManagedEntry(value={"active": True})))
             store.assert_called_once()
 
-    def test_full_staging_oauth_uses_same_explicit_database_as_claims(self):
+    def test_oauth_and_job_claims_use_the_owned_database(self):
         from scribeflow.cloud_gateway import _oauth_store
-        from scribeflow.cloud_dedup import FirestoreJobClaims
-        for env, expected in (({}, "scribeflow-oauth"), ({"SCRIBEFLOW_FIRESTORE_DATABASE": "scribeflow-probe"}, "scribeflow-probe")):
-            with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
-                with patch("key_value.aio.stores.firestore.FirestoreStore") as store:
-                    _oauth_store("sample")
-                    self.assertEqual(store.call_args.kwargs["database"], expected)
-                claims = FirestoreJobClaims("sample", None)
-                self.assertIn("/databases/" + expected + "/documents/", claims.collection_url)
+        from scribeflow.cloud_dedup import FirestoreJobClaims, DATABASE
+        with patch("key_value.aio.stores.firestore.FirestoreStore") as store:
+            _oauth_store("sample")
+            self.assertEqual(store.call_args.kwargs["database"], DATABASE)
+        claims = FirestoreJobClaims("sample", None)
+        self.assertIn("/databases/" + DATABASE + "/documents/", claims.collection_url)
 
     def test_oauth_store_isolated_by_client_and_origin_across_instances(self):
         from key_value.aio.stores.memory import MemoryStore
@@ -153,25 +151,6 @@ class CloudGatewayTests(unittest.TestCase):
         self.assertNotIn("retry", schema.get("required", []))
         self.assertNotIn("language", schema.get("required", []))
 
-    def test_probe_gateway_has_no_transcription_or_publication_tools(self):
-        from scribeflow.linked_drive import DRIVE_READONLY_SCOPE, DRIVE_SCOPE, DriveCredential
-        settings = {"SCRIBEFLOW_PROBE_ONLY": "true", "SCRIBEFLOW_REMOTE_TRANSFER": "official-cli",
-                    "SCRIBEFLOW_JOB": "scribeflow-transfer-probe"}
-        server = self.server(**settings)
-        tools = {tool.name for tool in asyncio.run(server.list_tools())}
-        self.assertIn("verify_drive_download", tools)
-        self.assertIn("get_download_status", tools)
-        self.assertFalse(tools & {"transcribe_audio", "retranscribe_audio", "publish_transcription"})
-        token = SimpleNamespace(token="synthetic", expires_at=int(time.time()) + 3600, scopes=[DRIVE_READONLY_SCOPE])
-        self.assertEqual(DriveCredential.from_connection(token, read_only=True).access_token, "synthetic")
-        with self.assertRaises(PermissionError):
-            DriveCredential.from_connection(token)
-        token.scopes.append(DRIVE_SCOPE)
-        with self.assertRaises(PermissionError):
-            DriveCredential.from_connection(token, read_only=True)
-        with self.assertRaises(ValueError):
-            self.server(**{**settings, "SCRIBEFLOW_JOB": "scribeflow-transcribe"})
-
     def test_owner_verified_google_email_required(self):
         owner = "owner@example.com"
         claims = {"email": owner, "email_verified": True, "sub": "google-123"}
@@ -228,6 +207,8 @@ class CloudGatewayTests(unittest.TestCase):
         server = self.server(
             SCRIBEFLOW_DRIVE_JOB_KEY=key,
             SCRIBEFLOW_GOOGLE_ADDITIONAL_EMAILS="second@example.com third@example.com",
+            SCRIBEFLOW_REMOTE_TRANSFER="official-cli",
+            SCRIBEFLOW_GWSCLI_PROFILES='{"google-0":"native-profile","google-1":"second-profile"}',
         )
         file_id = "audio_" + "a" * 26
         submitted = {"status": "submitted", "operation": "existing-test-operation"}
@@ -252,6 +233,7 @@ class CloudGatewayTests(unittest.TestCase):
                         self.assertEqual(result.structured_content, submitted)
                         check_file.assert_called_once()
                         self.assertEqual(check_file.call_args.args[0].access_token, grant.token)
+                        self.assertEqual(check_file.call_args.kwargs, {"max_audio_bytes": None} if index < 2 else {})
                         launch.assert_called_once()
                         self.assertEqual(launch.call_args.kwargs["owner"], subject)
                         envelope = launch.call_args.kwargs["drive_envelope"]
@@ -306,6 +288,14 @@ class CloudGatewayTests(unittest.TestCase):
                 ) as client:
                     metadata = await client.get("/.well-known/oauth-protected-resource/mcp")
                     self.assertEqual(metadata.status_code, 200)
+                    from scribeflow.cloud_gateway import _GOOGLE_EMAIL, _GOOGLE_PROFILE
+                    from scribeflow.linked_drive import DRIVE_SCOPE
+                    from mcp.shared.auth import OAuthClientInformationFull
+                    expected_scopes = {"openid", _GOOGLE_EMAIL, _GOOGLE_PROFILE, DRIVE_SCOPE}
+                    self.assertEqual(set(metadata.json()["scopes_supported"]), expected_scopes)
+                    authorization = await client.get("/.well-known/oauth-authorization-server")
+                    self.assertEqual(authorization.status_code, 200)
+                    self.assertEqual(set(authorization.json()["scopes_supported"]), expected_scopes)
                     anonymous = await client.post("/mcp", json={
                         "jsonrpc": "2.0", "id": 1, "method": "tools/list",
                     }, headers={"Accept": "application/json, text/event-stream"})
@@ -319,6 +309,15 @@ class CloudGatewayTests(unittest.TestCase):
                     })
                     self.assertEqual(registration.status_code, 201)
                     self.assertTrue(registration.json().get("client_id"))
+                    registered = OAuthClientInformationFull.model_validate(registration.json())
+                    self.assertEqual(set(registered.validate_scope(" ".join(sorted(expected_scopes)))), expected_scopes)
+                    # No hidden extra scope may be appended to the Google request.
+                    self.assertNotIn("scope", server.auth._extra_authorize_params)
+                    from urllib.parse import parse_qs, urlsplit
+                    upstream = server.auth._build_upstream_authorize_url(
+                        "synthetic-transaction", {"scopes": sorted(expected_scopes)}
+                    )
+                    self.assertEqual(set(parse_qs(urlsplit(upstream).query)["scope"][0].split()), expected_scopes)
 
         asyncio.run(check())
 

@@ -1,8 +1,8 @@
 {
   "production_ready": false,
   "blockers": [
-    "Live integrated Worker with native CLI profile, verified MCP account binding and serialized transfer",
-    "Live publication and approval recovery with the production OAuth grant",
+    "Production host OAuth persistence and status polling; staging download, transcription and TXT creation verified",
+    "Existing authorized account coverage, native profile concurrency and live approval/publication recovery",
     "Connection revocation and user-data cleanup verification",
     "Verified rollout and rollback procedure"
   ]
