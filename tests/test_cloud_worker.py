@@ -106,6 +106,49 @@ class CloudWorkerTests(unittest.TestCase):
             checkpoint.return_value.assert_called_once_with()
             self.assertIs(transcribe.call_args.kwargs["authorization_check"], checkpoint.return_value)
 
+    def test_transition_accepts_legacy_but_never_bypasses_bound_grant(self):
+        from cryptography.fernet import Fernet
+        from scribeflow.cloud_worker import _job_authorization
+        binding = "sf-oauth-v2-" + "a" * 64 + "__" + "b" * 43
+        legacy = DriveCredential("synthetic", int(time.time()) + 3600)
+        bound = DriveCredential("synthetic", int(time.time()) + 3600, binding, "google-user")
+        env = {**self.env, "GOOGLE_CLOUD_PROJECT": "demo-synthetic", "CLOUD_RUN_JOB": "worker",
+               "SCRIBEFLOW_DRIVE_JOB_KEY": Fernet.generate_key().decode(),
+               "SCRIBEFLOW_JOB_GRANT_TRANSITION_UNTIL": str(int(time.time()) + 900)}
+        with patch.dict(os.environ, env, clear=True), \
+             patch("google.auth.default", return_value=(object(), None)), \
+             patch("google.auth.transport.requests.AuthorizedSession"), \
+             patch("scribeflow.cloud_worker.GrantCheckpoint") as checkpoint:
+            for mode, accepts_legacy in (("transition", True), ("required", False), ("invalid", False)):
+                with self.subTest(mode=mode), patch.dict(os.environ, {"SCRIBEFLOW_JOB_GRANT_MODE": mode}):
+                    old = DriveCredential.open(legacy.seal(self.audio_id), self.audio_id)
+                    new = DriveCredential.open(bound.seal(self.audio_id), self.audio_id)
+                    if accepts_legacy:
+                        with _job_authorization(old, "google-user") as guard:
+                            self.assertTrue(callable(guard))
+                            guard()
+                            with patch("scribeflow.cloud_worker.time.time", return_value=int(env["SCRIBEFLOW_JOB_GRANT_TRANSITION_UNTIL"]) + 1):
+                                with self.assertRaises(ConnectionCheckFailed):
+                                    guard()
+                    else:
+                        with self.assertRaises(ConnectionCheckFailed), _job_authorization(old, "google-user"):
+                            self.fail("Unbound execution was accepted")
+                    checkpoint.return_value.side_effect = ConnectionRevoked("synthetic revoked")
+                    with self.assertRaises(ConnectionCheckFailed if mode == "invalid" else ConnectionRevoked), \
+                         _job_authorization(new, "google-user"):
+                        self.fail("Revoked execution was accepted")
+            checkpoint.return_value.side_effect = None
+            for mode in ("transition", "required"):
+                with patch.dict(os.environ, {"SCRIBEFLOW_JOB_GRANT_MODE": mode}), \
+                     _job_authorization(new, "google-user") as guard:
+                    self.assertIs(guard, checkpoint.return_value)
+            for deadline in ("", "invalid", str(int(time.time()) - 1), str(int(time.time()) + 3600)):
+                with patch.dict(os.environ, {"SCRIBEFLOW_JOB_GRANT_MODE": "transition", "SCRIBEFLOW_JOB_GRANT_TRANSITION_UNTIL": deadline}):
+                    with self.assertRaises(ConnectionCheckFailed), _job_authorization(old, "google-user"):
+                        self.fail("Unbounded or expired transition was accepted")
+                    with _job_authorization(new, "google-user") as guard:
+                        self.assertIs(guard, checkpoint.return_value)
+
     def test_job_error_does_not_log_secret(self):
         with patch("scribeflow.cloud_worker.run_job", side_effect=RuntimeError("API KEY SECRET")):
             with patch("sys.stdout") as stream:

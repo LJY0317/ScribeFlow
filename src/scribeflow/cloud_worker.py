@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -24,13 +25,30 @@ from .cloud_grant import GrantCheckpoint, ConnectionRevoked, ConnectionCheckFail
 
 @contextmanager
 def _job_authorization(credential, owner):
-    # A production execution must never silently fall back to a subject-wide
-    # authorization. Old envelopes remain readable for local compatibility.
+    # Strict by default. Only the operator-controlled, temporary migration
+    # setting permits old envelopes; bound envelopes are checked in both modes.
+    mode = os.environ.get("SCRIBEFLOW_JOB_GRANT_MODE", "required")
+    if mode not in {"required", "transition"}:
+        raise ConnectionCheckFailed("Invalid job authorization mode")
     key = getattr(credential, "connection_grant", "")
     if key == "":
-        if os.environ.get("CLOUD_RUN_JOB"):
+        if not os.environ.get("CLOUD_RUN_JOB"):
+            yield None
+            return
+        if mode != "transition":
             raise ConnectionCheckFailed("Production job lacks a verified connection binding")
-        yield None
+        raw = os.environ.get("SCRIBEFLOW_JOB_GRANT_TRANSITION_UNTIL", "")
+        if not re.fullmatch(r"[0-9]{1,12}", raw):
+            raise ConnectionCheckFailed("Missing job grant transition deadline")
+        deadline = int(raw)
+        def check_transition():
+            remaining = deadline - time.time()
+            if not 0 < remaining <= 1800:
+                raise ConnectionCheckFailed("Job grant transition window has ended")
+        check_transition()
+        # Even an already running legacy execution stops at its next operation
+        # checkpoint after the bounded window. It has no per-grant identifier.
+        yield check_transition
         return
     if not isinstance(key, str) or credential.owner != owner:
         raise ConnectionCheckFailed("Job owner does not match the original connection")

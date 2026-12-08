@@ -7,6 +7,7 @@ from unittest.mock import patch
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -227,6 +228,81 @@ esac
         ])
         self.assertNotIn("private@example.org", result.stdout)
         self.assertNotIn("private-secret", result.stdout)
+
+    def test_worker_grant_transition_gates_each_stage_and_never_weakens_oauth(self):
+        with patch.dict(os.environ, {"GCP_PROJECT": "example-project"}):
+            spec = importlib.util.spec_from_file_location("grant_resources", self.scripts / "cloud-run-resources.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        old = "ghcr.io/example/scribeflow@sha256:" + "a" * 64
+        new = "ghcr.io/example/scribeflow@sha256:" + "b" * 64
+        old_digest = "cache.example/scribeflow@sha256:" + "c" * 64
+        new_digest = "cache.example/scribeflow@sha256:" + "d" * 64
+        deadline = int(time.time()) + 900
+        gateway = self.service["spec"]["template"]["spec"]["containers"][0]
+        gateway["image"] = old
+        gateway["env"].append({"name":"SCRIBEFLOW_OAUTH_LOCAL_REVOCATION", "value":"1"})
+        worker = self.worker("scribeflow-transcribe", "us-central1")
+        wc = module.worker_spec(worker)["containers"][0]
+        wc["image"] = old
+        worker["status"] = {"conditions":[{"type":"Ready","status":"True"}]}
+        baseline = self.root / "checkpoint.json"
+        baseline.write_text(json.dumps({"phase":"verified_current_baseline", "project":"example-project", "gateway":"scribeflow-mcp",
+            "worker":"scribeflow-transcribe", "gateway_region":"asia-northeast3", "worker_region":"us-central1",
+            "gateway_revision":"current", "image":old, "oauth_revocation_mode":"1", "gateway_digest":old_digest}))
+        release = {"primary_verification":{"image":old},
+            "worker_grant_candidate":{"image":new,"ci_run":123,"ci_status":"completed","ci_conclusion":"success",
+                "ci_jobs":{k:{"conclusion":"success"} for k in ("unittest","firestore-emulator","image")}},
+            "worker_grant_transition_review":{"authorized":True,"from_image":old,"to_image":new,"ci_run":123,
+                "from_revision":"current","from_digest":old_digest,"deadline":deadline}}
+        self.release_status.write_text(json.dumps(release))
+        def target():
+            return self.service, "us-central1", "scribeflow-transcribe", gateway["image"]
+        def query(*args):
+            if args[:3] == ("run","jobs","describe"):
+                return worker
+            if args[:3] == ("run","revisions","describe"):
+                return {"metadata":{"name":args[3]},"status":{"imageDigest":old_digest if args[3]=="current" else new_digest}}
+            raise AssertionError(args)
+        with patch.object(module,"selected_target",side_effect=target), patch.object(module,"query",side_effect=query), \
+             patch.object(module,"require_idle_worker") as idle, patch.object(module,"mutate") as mutate:
+            module.worker_grant_transition("prepare", baseline=baseline)
+            mutate.assert_not_called()
+            with self.assertRaises(SystemExit):
+                module.worker_grant_transition("switch", True, baseline=baseline)
+            mutate.assert_not_called()
+            idle.side_effect = SystemExit("active")
+            with self.assertRaises(SystemExit):
+                module.worker_grant_transition("prepare", True, baseline=baseline)
+            mutate.assert_not_called()
+            idle.side_effect = None
+            module.worker_grant_transition("prepare", True, baseline=baseline)
+            mutate.assert_called_once_with("run","jobs","update","scribeflow-transcribe","--region=us-central1", f"--image={new}",
+                f"--update-env-vars=SCRIBEFLOW_JOB_GRANT_MODE=transition,SCRIBEFLOW_JOB_GRANT_TRANSITION_UNTIL={deadline}")
+            mutate.reset_mock()
+            wc["image"] = new
+            wc["env"] += [{"name":"SCRIBEFLOW_JOB_GRANT_MODE","value":"transition"},
+                          {"name":"SCRIBEFLOW_JOB_GRANT_TRANSITION_UNTIL","value":str(deadline)}]
+            module.worker_grant_transition("switch", True, baseline=baseline)
+            mutate.assert_called_once_with("run","services","update","scribeflow-mcp","--region=asia-northeast3",f"--image={new}")
+            mutate.reset_mock()
+            gateway["image"] = new
+            self.service["status"] = {"latestReadyRevisionName":"new", "traffic":[{"revisionName":"new","percent":100}]}
+            with self.assertRaises(SystemExit):
+                module.worker_grant_transition("enforce", True, baseline=baseline)
+            mutate.assert_not_called()
+            release["worker_grant_transition_review"]["verified_gateway"] = {"revision":"new","digest":new_digest,
+                "profile_history_verified":True,"oauth_verified":True}
+            self.release_status.write_text(json.dumps(release))
+            gateway["env"][-1]["value"] = "0"
+            with self.assertRaises(SystemExit):
+                module.worker_grant_transition("enforce", True, baseline=baseline)
+            mutate.assert_not_called()
+            gateway["env"][-1]["value"] = "1"
+            with patch.object(module.time,"time",return_value=deadline+1):
+                module.worker_grant_transition("enforce", True, baseline=baseline)
+            mutate.assert_called_once_with("run","jobs","update","scribeflow-transcribe","--region=us-central1",
+                "--remove-env-vars=SCRIBEFLOW_JOB_GRANT_MODE,SCRIBEFLOW_JOB_GRANT_TRANSITION_UNTIL")
 
     def test_update_requires_idle_consistent_current_deployment(self):
         for problem in ("FAKE_ACTIVE_EXECUTION", "FAKE_EXECUTION_QUERY_FAILURE", "FAKE_WORKER_MISMATCH"):

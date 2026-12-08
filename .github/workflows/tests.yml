@@ -22,7 +22,10 @@ concurrency:
 
 jobs:
   unittest:
-    runs-on: ubuntu-latest
+    # Avoid unexpected runner OS changes and the much larger FFmpeg dependency
+    # install on newer images. Never skip audio tests to pass the release gate.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -35,9 +38,10 @@ jobs:
       - name: Install FFmpeg and FFprobe for audio tests
         run: |
           if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
-            timeout 180 sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update -qq
-            timeout 180 sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y ffmpeg
+            timeout 300 sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update -qq
+            timeout 300 sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y --no-install-recommends ffmpeg
           fi
+          command -v ffmpeg && command -v ffprobe
           ffmpeg -version | sed -n '1p'
           ffprobe -version | sed -n '1p'
       - name: Check deployment helper syntax

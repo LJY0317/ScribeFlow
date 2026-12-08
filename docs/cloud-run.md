@@ -241,7 +241,23 @@ bash scripts/audit-cloud-storage.sh
 
 **Worker 연결 확인 (전환 후보):** 새 Gateway는 검증된 다운스트림 JWT/JTI에 연결된 무작위 grant 키와 Google subject를 기존 암호화 작업 봉투 안에 추가합니다. 새 Worker는 실행 직전 subject 일치와 grant 상태를 확인하고, 각 Drive MCP 호출·native 다운로드 시작·유료 요청(분할 재요청 포함)·전사문 저장 전에도 확인합니다. Firestore의 기존 OAuth 레코드에서 만료/폐기 필드만 읽고 별도 차단 표시를 확인합니다. 자격 증명 복호화, 추가 DB, 별도 IAM 권한은 필요하지 않도록 설계했습니다. 누락·만료·철회·확인 불가 시 새 요청을 시작하지 않습니다. 이미 보낸 API 호출을 취소하거나 과금을 되돌릴 수 없고 확인 직후 철회되는 경쟁 조건은 남습니다. 작업 중 철회가 확인되면 새 전사문/초안 저장을 막되, 중복 과금 방지에 필요한 작업 영수증과 기존 subject 단위 공유 기록은 일괄 제거하지 않습니다. 이미 발급된 native CLI 프로필·완료 영수증·기존 출판 복구 초안은 여전히 subject 단위이며 호스트별 삭제는 미완료입니다. 기존 `inference_started` 기록이 남으면 자동 재전사를 유도하지 마세요.
 
-이 후보는 봉투 형식이 세 필드에서 다섯 필드로 바뀝니다. 기존 Worker는 새 봉투를 읽지 못하고 새 운영 Worker는 연결 정보 없는 기존 봉투를 거부합니다. 따라서 단순한 호환 이미지 업데이트 대상으로 간주하지 않습니다. 활성/미확인 작업이 없는지 확인하고 새 작업 요청을 중단한 전환 구간, 두 이미지의 실제 호환/복구 계획 및 검증을 확보하기 전에는 운영에 배포하지 않습니다. 일반 조회와 기존 OAuth 저장 영역은 변경하지 않습니다. 새 형식의 grant 검증은 기존 토큰 차단 기능을 대체하지 않습니다.
+이 후보는 봉투 형식이 세 필드에서 다섯 필드로 바뀝니다. 기존 Worker는 새 봉투를 읽지 못합니다. 새 Worker는 기본적으로 연결 정보 없는 운영 작업을 거부하지만, 관리자가 설정한 최대 30분의 전환 기한 동안에만 기존 봉투를 허용합니다. 기존 봉투는 특정 연결의 철회를 확인할 수 없으며 기한 확인만 합니다. 전환 기한이 지나면 이미 시작된 기존 형식 작업도 다음 Drive 호출·다운로드·유료 요청·저장 검사에서 차단됩니다. 새 형식은 전환 중에도 원래 grant 확인을 항상 수행합니다. 일반 조회와 OAuth 저장 영역은 변경하지 않습니다.
+
+**Worker 봉투 전환 절차:** 일반 `--primary-update`로 이 후보를 배포하지 않습니다. 전체 CI/이미지/기존 비공개 복구 기준점을 확인한 뒤 정확한 이미지 쌍, CI 번호, 기존 리비전 및 다이제스트, Unix 초 단위의 전환 기한을 `worker_grant_transition_review`에 기록합니다. 모든 단계는 미리보기가 기본이고 각각 `--apply`가 필요합니다. 새 전사 요청은 전환 동안 피하고, 활성/미확인 실행 및 설정 변경 여부를 단계별로 확인합니다. 기존 OAuth 철회 모드 1은 유지합니다.
+
+```bash
+BASE="$HOME/.config/scribeflow/production-baseline/checkpoint.json"
+python3 scripts/cloud-run-resources.py worker-grant-transition prepare --baseline "$BASE"
+# 검토 후 --apply: Worker만 새 이미지 및 기한 있는 전환 모드로 변경.
+python3 scripts/cloud-run-resources.py worker-grant-transition switch --baseline "$BASE"
+# 검토 후 --apply: Gateway만 새 이미지로 변경.
+# 실제 프로필/이력/OAuth discovery 확인 후 새 리비전과 다이제스트를
+# review.verified_gateway에 기록하고 다시 미리보기.
+python3 scripts/cloud-run-resources.py worker-grant-transition enforce --baseline "$BASE"
+# 검토 후 --apply: Worker에서 두 전환 환경변수를 제거하여 엄격 모드 적용.
+```
+
+이 전환은 원자적인 클라우드 작업이 아닙니다. 실패하면 현재 리소스 상태를 먼저 확인하고 동일 명령을 맹목적으로 재시도하지 않습니다. Gateway 변경 전에는 기존 복구 설정을 이용해 이전 Worker를 복구할 수 있지만, 새 Gateway를 활성화한 뒤에는 새 Worker를 유지합니다. 엄격 모드 적용 이후 기존 Gateway/Worker 쌍으로 전사 기능을 복구하면 연결별 보호가 사라지므로 허용하지 않습니다. 기존 Gateway는 새 엄격 Worker와 함께 조회용 비상 복구에만 사용할 수 있으며 이전 형식 전사 요청은 실패합니다. 완전한 운영 복구는 새 형식과 차단 표시를 이해하는 검증된 이미지가 필요합니다. 이미 보낸 요청이나 전환 직전 시작된 작업을 즉시 중단할 수 있다고 가정하지 않습니다. 작업 영수증·비용 중복 방지 기록을 임의로 초기화하지 않습니다.
 
 **Google 자체 권한 철회 신호:** [Cross-Account Protection (RISC)](https://developers.google.com/identity/protocols/risc)는 서비스 약관 동의, RISC API 및 이벤트 스트림 구성이 별도로 필요하고 Workspace 계정에는 이벤트를 제공하지 않습니다. 현재는 등록하지 않습니다. 도입 시 Google 서명키/issuer/audience 검증과 이벤트 JTI의 중복 방지, 토큰별 식별자·검증된 subject의 대응, 재동의/회전 이후 늦게 도착한 이벤트, 놓친 이벤트를 모두 고려해야 합니다. Google 이벤트는 호스트의 무통지 연결 해제를 알려 주는 기능이 아닙니다. 서로 다른 호스트가 동일 Google subject를 쓰므로 subject만으로 전체 연결을 삭제하거나 원본·전사문·공유 프로필을 지우지 않습니다. 미확인 prefix/해시나 오래된 이벤트를 근거로 정상 grant를 폐기하지 않습니다. 현 단계는 호스트 표준 철회 요청 및 Google 갱신 거부를 이용한 감지와 Worker 연결 확인으로 범위를 제한합니다.
 
