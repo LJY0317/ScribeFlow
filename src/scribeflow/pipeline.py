@@ -14,6 +14,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from math import ceil
@@ -33,7 +34,7 @@ from .engine import (
 )
 from .formatting import format_paragraphs
 from .provenance import (
-    TranscriptMetadata, can_upgrade_transcript,
+    TranscriptMetadata, build_revision, can_upgrade_transcript,
     source_fingerprint, stamp_transcript, transcript_model, transcript_detail,
 )
 
@@ -211,6 +212,62 @@ def assemble_transcript(
     return (text + "\n" if text else ""), tuple(dict.fromkeys(languages))
 
 
+def collect_run_metadata(job_dir: Path, manifest: dict, *, output_format: str,
+                         elapsed_seconds: float) -> dict:
+    """Summarize the existing immutable plan and paid-attempt journal.
+
+    Older cached results can lack a request journal or provider observations.
+    Do not turn missing history into zero calls or invented usage.
+    """
+    journal_path = job_dir / "attempts.json"
+    journal = json.loads(journal_path.read_text(encoding="utf-8")) if journal_path.exists() else {}
+    requests = []
+
+    def visit(name, start, end):
+        state = journal.get(name, {})
+        split = state.get("state") == "split"
+        result_path = job_dir / "transcripts" / (name + ".json")
+        result = json.loads(result_path.read_text(encoding="utf-8")) if result_path.exists() and not split else {}
+        observed = state.get("request") if split else result.get("request")
+        entry = {"chunk": name, "start_seconds": start, "end_seconds": end,
+                 "encoding": manifest.get("encoding") if "-" not in name else "stream-copy",
+                 "outcome": "subdivided" if split else "completed"}
+        if not state:
+            entry["outcome"] = "cached_untracked"
+        if split:
+            entry["fallback_reason"] = state.get("reason")
+        if isinstance(observed, dict):
+            entry.update(observed)
+        requests.append(entry)
+        if split:
+            for i, (a, b) in enumerate(state["ranges"], 1):
+                visit(f"{name}-{i}", a, b)
+
+    for chunk in manifest["chunks"]:
+        visit(f"{chunk['index']:04d}", chunk["start"], chunk["end"])
+    tracked = sum(r["outcome"] != "cached_untracked" for r in requests)
+    fallback_count = sum(r["outcome"] == "subdivided" for r in requests)
+    run = {
+        "schema": 1, "language": manifest.get("language"),
+        "keywords": manifest.get("keywords"), "prompt": manifest.get("prompt"),
+        "detail": manifest.get("detail", "plain"),
+        "output_format": output_format, "requested_chunk_seconds": manifest.get("chunk_seconds"),
+        "configured_overlap_seconds": manifest.get("overlap_seconds"),
+        "planned_chunk_count": len(manifest["chunks"]),
+        "api_request_count": tracked if tracked == len(requests) else None,
+        "recorded_request_count": tracked,
+        "fallback_count": fallback_count if tracked == len(requests) else None,
+        "processing_elapsed_seconds": round(elapsed_seconds, 3),
+        "requests": requests,
+    }
+    if revision := build_revision():
+        run["build_revision"] = revision
+    execution = os.environ.get("CLOUD_RUN_EXECUTION", "")
+    if re.fullmatch(r"[a-z][a-z0-9-]{0,100}", execution):
+        run["cloud_run_execution"] = execution
+    return run
+
+
 def transcribe(
     source: str,
     output: str | None = None,
@@ -344,6 +401,7 @@ def _transcribe_locked(
         if replacement is None:
             ensure_free_destination(paths)
         try:
+            started = time.monotonic()
             transcribe_file(
                 local_source, job_dir, chunk_seconds=chunk_seconds,
                 overlap_seconds=overlap_seconds, language=language,
@@ -376,6 +434,11 @@ def _transcribe_locked(
                     completed_at=datetime.now(timezone.utc),
                     detected_languages=detected_languages,
                     detail=detail,
+                    run=collect_run_metadata(
+                        job_dir, manifest,
+                        output_format=Path(paths.transcript).suffix.lower()[1:],
+                        elapsed_seconds=time.monotonic() - started,
+                    ),
                 ),
             )
             if (manifest["source_sha256"] != settings["source_sha256"]

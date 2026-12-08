@@ -6,6 +6,8 @@ import os
 import re
 from pathlib import Path
 
+from .provenance import provider_observations
+
 MODEL = "gemini-3.5-transcribe"
 # Application limits, not guaranteed provider limits. A 26m07s/38.33 MB
 # plain request passed; 44m45s returned STOP with no parts.
@@ -60,7 +62,8 @@ def create_client():
 
 
 def transcribe_chunk(client, audio: Path, *, language: str, keywords: tuple[str, ...],
-                     detail: str = "plain", chunk_index: int = 1):
+                     detail: str = "plain", chunk_index: int = 1,
+                     observations: dict | None = None):
     from google.genai import types
 
     from .cloud_run import normalize_transcription_detail
@@ -88,6 +91,8 @@ def transcribe_chunk(client, audio: Path, *, language: str, keywords: tuple[str,
             audio_transcription_config=types.AudioTranscriptionConfig(**config),
         ),
     )
+    if observations is not None:
+        observations.update(provider_observations(response, gemini=True))
     for candidate in response.candidates or []:
         reason = getattr(candidate.finish_reason, "value", candidate.finish_reason)
         if reason and reason != "STOP":

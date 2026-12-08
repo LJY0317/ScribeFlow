@@ -91,7 +91,9 @@ class LosslessAudioTests(unittest.TestCase):
         def create(*, file, **payload):
             captured.append((Path(file.name).suffix, file.read()))
             self.assertEqual(payload["model"], "gpt-transcribe")
-            return SimpleNamespace(text="테스트 전사 결과.")
+            return SimpleNamespace(text="테스트 전사 결과.", _request_id="req_example",
+                usage=SimpleNamespace(input_tokens=10, output_tokens=3, total_tokens=13,
+                    input_token_details=SimpleNamespace(audio_tokens=8, text_tokens=2)))
         return SimpleNamespace(
             audio=SimpleNamespace(transcriptions=SimpleNamespace(create=create))
         )
@@ -111,6 +113,16 @@ class LosslessAudioTests(unittest.TestCase):
             manifest = json.loads((root / "output" / "manifest.json").read_text())
             self.assertEqual(manifest["encoding"], "original")
             self.assertEqual(len(manifest["chunks"]), 1)
+            from scribeflow.pipeline import collect_run_metadata
+            run = collect_run_metadata(root / "output", manifest, output_format="txt", elapsed_seconds=1.5)
+            self.assertEqual((run["language"], run["keywords"], run["prompt"], run["detail"]),
+                             ("auto", [], "", "plain"))
+            self.assertEqual((run["api_request_count"], run["fallback_count"]), (1, 0))
+            request = run["requests"][0]
+            self.assertEqual(request["audio_size_bytes"], len(original))
+            self.assertEqual(request["request_id"], "req_example")
+            self.assertEqual(request["usage"]["input_token_details"], {"audio_tokens": 8, "text_tokens": 2})
+            self.assertEqual(request["usage"]["total_tokens"], 13)
 
     def test_gemini_provider_preserves_original_bytes_and_uses_native_config(self):
         from google.genai import types
@@ -119,7 +131,11 @@ class LosslessAudioTests(unittest.TestCase):
             root = Path(folder)
             source = self.make_audio(root, ".m4a", duration=3)
             original = source.read_bytes()
-            response = types.GenerateContentResponse(candidates=[types.Candidate(
+            response = types.GenerateContentResponse(
+                response_id="gemini-result-1", model_version=MODEL,
+                usage_metadata=types.GenerateContentResponseUsageMetadata(
+                    prompt_token_count=100, candidates_token_count=12, total_token_count=112),
+                candidates=[types.Candidate(
                 finish_reason="STOP",
                 content=types.Content(parts=[types.Part(
                     text="테스트 결과",
@@ -141,7 +157,12 @@ class LosslessAudioTests(unittest.TestCase):
                 self.assertEqual(config.language_codes, ["ko-KR"])
                 self.assertEqual(config.custom_vocabulary, ["OAuth"])
                 cached = json.loads((root / "output" / "transcripts" / "0001.json").read_text())
-                self.assertEqual(cached, {"text": "테스트 결과", "languages": ["ko-KR"]})
+                self.assertEqual(cached["text"], "테스트 결과")
+                self.assertEqual(cached["languages"], ["ko-KR"])
+                self.assertEqual(cached["request"]["response_id"], "gemini-result-1")
+                self.assertEqual(cached["request"]["model_version"], MODEL)
+                self.assertEqual(cached["request"]["usage"], {
+                    "prompt_token_count": 100, "candidates_token_count": 12, "total_token_count": 112})
                 transcribe_file(source, root / "output", model=MODEL, language="ko", keywords=("OAuth",))
                 generate.assert_called_once()
             self.assertEqual(source.read_bytes(), original)
@@ -196,7 +217,7 @@ class LosslessAudioTests(unittest.TestCase):
     def test_gemini_confirmed_empty_splits_only_failed_range_and_reuses_children(self):
         from google.genai import types
         from scribeflow.gemini_transcribe import MODEL
-        from scribeflow.pipeline import assemble_transcript
+        from scribeflow.pipeline import assemble_transcript, collect_run_metadata
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             source = self.make_audio(root, ".m4a", duration=280)
@@ -216,6 +237,12 @@ class LosslessAudioTests(unittest.TestCase):
                 self.assertIn("[00:00:00–00:02:20]\nfirst", text)
                 self.assertIn("[00:02:20–00:03:30]\nchild one", text)
                 self.assertIn("child two", text)
+                run = collect_run_metadata(output, manifest, output_format="txt", elapsed_seconds=1)
+                self.assertEqual((run["api_request_count"], run["fallback_count"], run["planned_chunk_count"]), (4, 1, 2))
+                self.assertEqual([(r["chunk"], r["outcome"], r["start_seconds"], r["end_seconds"]) for r in run["requests"]],
+                                 [("0001", "completed", 0, 140), ("0002", "subdivided", 140, 280),
+                                  ("0002-1", "completed", 140, 210), ("0002-2", "completed", 210, 280)])
+                self.assertEqual(run["requests"][1]["fallback_reason"], "gemini_empty_response")
                 transcribe_file(source, output, model=MODEL, chunk_seconds=140, overlap_seconds=0)
                 self.assertEqual(generate.call_count, 4)
             self.assertEqual(source.read_bytes(), original)

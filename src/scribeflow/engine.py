@@ -11,11 +11,14 @@ import shutil
 import tempfile
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from .credentials import get_api_key
 from . import gemini_transcribe
 from .cloud_run import normalize_transcription_detail
+from .provenance import build_revision, provider_observations
+from . import __version__
 
 MODEL = "gpt-transcribe"
 MAX_UPLOAD_BYTES = 25_000_000  # OpenAI file limit in bytes.
@@ -513,10 +516,15 @@ def transcribe_file(
             # Write before the provider call. No automatic replay after an
             # ambiguous network error, process loss or interrupted cache write.
             persist(name, {"state": "submitted"})
+            started = time.monotonic()
+            observations = {"scribeflow_version": __version__, "audio_size_bytes": audio_path.stat().st_size}
+            if revision := build_revision():
+                observations["build_revision"] = revision
             try:
                 if gemini:
                     text, detected_languages = gemini_transcribe.transcribe_chunk(
                         client, audio_path, language=language, keywords=keywords,
+                        observations=observations,
                         **({"detail": detail, "chunk_index": chunk.index} if detail != "plain" else {}),
                     )
                 else:
@@ -529,6 +537,7 @@ def transcribe_file(
                         payload["prompt"] = prompt
                     with audio_path.open("rb") as audio:
                         response = client.audio.transcriptions.create(file=audio, **payload)
+                    observations.update(provider_observations(response, gemini=False))
                     text = getattr(response, "text", None)
                     detected_languages = [
                         d.get("code") if isinstance(d, dict) else getattr(d, "code", None)
@@ -556,9 +565,11 @@ def transcribe_file(
                     overlap = min(overlap_seconds, chunk.duration / 8,
                                   max(0.0, remaining_budget() - chunk.duration))
                     second_start = round(max(chunk.start, cut - overlap), 3)
+                observations["elapsed_seconds"] = round(time.monotonic() - started, 3)
+                reason = exc.code if isinstance(exc, gemini_transcribe.GeminiTranscriptionError) else "http_413"
                 state = {"state": "split", "ranges": [
                     [chunk.start, cut], [second_start, chunk.end],
-                ]}
+                ], "reason": reason, "request": observations}
                 persist(name, state)
                 release(audio_path)
                 print(f"[{name}] confirmed provider limit/empty response; subdividing only this range",
@@ -566,10 +577,11 @@ def transcribe_file(
             else:
                 if not isinstance(text, str):
                     raise RuntimeError("API에서 텍스트 결과를 받지 못했습니다.")
+                observations["elapsed_seconds"] = round(time.monotonic() - started, 3)
                 result = {"text": text.strip(), "languages": [
                     code for code in detected_languages
                     if isinstance(code, str) and re.fullmatch(r"[A-Za-z]+(?:-[A-Za-z0-9]+)*", code)
-                ]}
+                ], "request": observations}
                 write_text_atomic(result_path, json.dumps(result, ensure_ascii=False))
                 release(audio_path)
                 return result

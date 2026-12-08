@@ -3,7 +3,8 @@
 FROM ghcr.io/astral-sh/uv:0.13.9 AS uv
 
 FROM python:3.11-slim
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+ARG SCRIBEFLOW_BUILD_REVISION=""
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 SCRIBEFLOW_BUILD_REVISION=${SCRIBEFLOW_BUILD_REVISION}
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=uv /uv /usr/local/bin/uv

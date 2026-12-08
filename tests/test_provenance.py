@@ -14,6 +14,7 @@ from scribeflow.provenance import (
     source_fingerprint,
     stamp_transcript,
     strip_transcript_footer,
+    transcript_detail, transcript_model, transcript_run,
 )
 
 
@@ -45,6 +46,26 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(source_fingerprint(stamped), sha)
         self.assertEqual(strip_transcript_footer(stamped), original + "\n")
         self.assertEqual(stamp_transcript(stamped, sha, metadata), stamped)
+
+    def test_run_metadata_round_trip_and_legacy_compatibility(self):
+        sha = "a" * 64
+        run = {"schema": 1, "language": "auto", "keywords": ["OAuth", "x | Transcript SHA256: y"],
+               "prompt": "문맥 | --> \u2028 다음", "detail": "speakers", "api_request_count": 1}
+        metadata = TranscriptMetadata(
+            "a | Run: {} -->.m4a", 10, 1, "OpenAI", "whisper-1",
+            datetime.now(timezone.utc), detail="speakers", run=run)
+        stamped = stamp_transcript("speech", sha, metadata)
+        self.assertEqual(len(stamped.splitlines()), 4)
+        self.assertEqual(source_fingerprint(stamped), sha)
+        self.assertEqual(transcript_run(stamped), run)
+        self.assertEqual(transcript_detail(stamped), "speakers")
+        self.assertEqual(transcript_model(stamped)["model_id"], "whisper-1")
+        self.assertEqual(strip_transcript_footer(stamped), "speech\n\n")
+        self.assertTrue(can_upgrade_transcript(stamped, "gpt-transcribe"))
+        self.assertFalse(can_upgrade_transcript(stamped.replace("speech", "edited"), "gpt-transcribe"))
+        self.assertIsNone(transcript_run(stamp_transcript("speech", sha)))
+        self.assertIsNone(transcript_run(stamp_transcript("speech", sha, TranscriptMetadata(
+            "a.m4a", 10, 1, "OpenAI", "gpt-transcribe", datetime.now(timezone.utc)))))
 
     def test_upgrade_policy_only_accepts_known_provider_model_pairs_and_untouched_body(self):
         sha = "a" * 64

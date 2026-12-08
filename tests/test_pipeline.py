@@ -103,6 +103,13 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(source_fingerprint(content), hashlib.sha256(audio.read_bytes()).hexdigest())
             from scribeflow.quality import comparable_text
             self.assertEqual(comparable_text(content), comparable_text("테스트 전사문"))
+            from scribeflow.provenance import transcript_run
+            run = transcript_run(content)
+            self.assertEqual(run["output_format"], "md")
+            # Legacy-style cache fixture has no paid-attempt journal.
+            self.assertIsNone(run["api_request_count"])
+            self.assertIsNone(run["fallback_count"])
+            self.assertEqual(run["requests"][0]["outcome"], "cached_untracked")
 
     def test_local_gemini_detail_has_separate_filename_and_provenance(self):
         from scribeflow.provenance import transcript_detail

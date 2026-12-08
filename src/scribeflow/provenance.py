@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import os
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -71,6 +73,7 @@ class TranscriptMetadata:
     snapshot: str | None = None
     detected_languages: tuple[str, ...] = ()
     detail: str = "plain"
+    run: dict | None = None
 
 
 def source_fingerprint(transcript: str) -> str | None:
@@ -97,6 +100,69 @@ def transcript_detail(transcript: str) -> str:
     return match[1] if match else "plain"
 
 
+def transcript_run(transcript: str) -> dict | None:
+    """Read the versioned run metadata; legacy settings remain unknown."""
+    footer = _FOOTER.search(transcript)
+    if not footer:
+        return None
+    match = re.search(r" \| Run: (\{[^|]*\}) \| Transcript SHA256:",
+                      footer["metadata"] or "")
+    if not match:
+        return None
+    try:
+        data = json.loads(match[1])
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) and data.get("schema") == 1 else None
+
+
+def _footer_json(value) -> str:
+    # Prevent arbitrary filenames, keywords and prompts from creating a
+    # second footer field, terminating an HTML comment, or adding a line.
+    return (json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            .replace("|", r"\u007c").replace("<", r"\u003c").replace(">", r"\u003e")
+            .replace(chr(0x2028), r"\u2028").replace(chr(0x2029), r"\u2029"))
+
+
+def _safe_identifier(value):
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,200}", value) else None
+
+
+def build_revision() -> str | None:
+    # The tested container build supplies its public source revision. Do not
+    # guess a checkout revision for editable or locally installed packages.
+    value = os.environ.get("SCRIBEFLOW_BUILD_REVISION", "")
+    return value if re.fullmatch(r"[0-9a-f]{40,64}", value) else None
+
+
+def provider_observations(response, *, gemini: bool) -> dict:
+    """Keep only actual provider identifiers and numeric usage, never raw responses."""
+    result = {}
+    request_id = _safe_identifier(getattr(response, "response_id" if gemini else "_request_id", None))
+    if request_id:
+        result["response_id" if gemini else "request_id"] = request_id
+    if gemini:
+        version = _safe_identifier(getattr(response, "model_version", None))
+        if version:
+            result["model_version"] = version
+    usage = getattr(response, "usage_metadata" if gemini else "usage", None)
+    fields = (("prompt_token_count", "candidates_token_count", "total_token_count",
+               "cached_content_token_count", "thoughts_token_count", "tool_use_prompt_token_count")
+              if gemini else ("input_tokens", "output_tokens", "total_tokens", "seconds"))
+    def numbers(obj, names):
+        return {name: value for name in names
+                if type(value := getattr(obj, name, None)) in (int, float)
+                and math.isfinite(value) and value >= 0}
+    actual_usage = numbers(usage, fields)
+    if not gemini:
+        details = numbers(getattr(usage, "input_token_details", None), ("audio_tokens", "text_tokens"))
+        if details:
+            actual_usage["input_token_details"] = details
+    if actual_usage:
+        result["usage"] = actual_usage
+    return result
+
+
 def strip_transcript_footer(transcript: str) -> str:
     """Remove the current or legacy footer for speech-only comparisons."""
     return _FOOTER.sub("", transcript)
@@ -116,8 +182,7 @@ def stamp_transcript(
     separator = "\n" if transcript.endswith("\n") else "\n\n"
     footer = f"<!-- ScribeFlow SHA256: {sha256} -->\n"
     if metadata is not None:
-        filename = json.dumps(metadata.source_filename, ensure_ascii=False)
-        filename = filename.replace(">", r"\u003e")
+        filename = _footer_json(metadata.source_filename)
         duration = timedelta(milliseconds=round(metadata.duration_seconds * 1000))
         completed_at = metadata.completed_at.isoformat(timespec="seconds")
         detected_languages = ", ".join(metadata.detected_languages) or "확인 불가"
@@ -125,7 +190,8 @@ def stamp_transcript(
             f"<!-- ScribeFlow Metadata: Source: {filename} | Duration: {duration}"
             f" | Size: {metadata.source_size_bytes:,} bytes"
             f" | Detected languages: {detected_languages}"
-            f" | Transcript SHA256: {_body_sha256(transcript + separator)}"
+            + (f" | Run: {_footer_json(metadata.run)}" if metadata.run is not None else "")
+            + f" | Transcript SHA256: {_body_sha256(transcript + separator)}"
             + (f" | Detail: {metadata.detail}" if metadata.detail != "plain" else "")
             + f" | Provider: {metadata.provider} | Model ID: {metadata.model_id}"
             f" | Snapshot: {metadata.snapshot or '미공개'} | Transcribed at: {completed_at}"
