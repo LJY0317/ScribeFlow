@@ -56,6 +56,13 @@ class FirestoreEmulatorTests(scenarios.LocalOAuthTests):
     async def raw_document(self, collection, key):
         return (await self.store._client.collection(collection).document(key).get()).to_dict()
 
+    async def write_as_legacy(self, key, value):
+        client = firestore.AsyncClient(project=self.project, database=DATABASE, credentials=AnonymousCredentials())
+        self.addAsyncCleanup(self.close_transport, client)
+        old = FirestoreStore(client=client)
+        old._serialization_adapter = self.store._serialization_adapter
+        await old.put(key, value, collection=UPSTREAM_COLLECTION, ttl=60)
+
     async def test_legacy_provider_records_are_compatible_and_revoked_tokens_stay_inert(self):
         # Recreate the pre-upgrade encrypted Firestore storage and SDK token
         # model in the same namespace, without using any actual Google token.

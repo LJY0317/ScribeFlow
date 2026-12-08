@@ -36,6 +36,10 @@ _REVOKED = "scribeflow_revoked"
 # Longer than every in-flight Gateway request. Uses the existing native TTL
 # policy; the marker contains no tokens, profile, email or Drive data.
 _TOMBSTONE_TTL = timedelta(days=1)
+# A disjoint marker survives an unguarded legacy writer replacing the original
+# grant document. Keep it past the normal one-year downstream refresh lifetime
+# and the stored grant's expiry. Reuse the existing collection/TTL policy.
+_DENIAL_TTL = timedelta(days=366)
 
 
 class GrantRevoked(PermissionError):
@@ -54,11 +58,27 @@ class RevocableFirestoreStore(FirestoreStore):
         collection, key = self._sanitize_collection_and_key(UPSTREAM_COLLECTION, key)
         return self._client.collection(collection).document(key)
 
-    async def grant_version(self, key):
-        await self.setup_collection(collection=UPSTREAM_COLLECTION)
+    @staticmethod
+    def _denial_key(key):
+        # Real grant keys start with their OAuth namespace, never this prefix.
+        return "sf-revoked-v1-" + hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+    async def _live_snapshot(self, key):
         snapshot = await self._grant_ref(key).get()
         data = snapshot.to_dict()
-        return snapshot.update_time if data and not data.get(_REVOKED) else None
+        if not data or data.get(_REVOKED):
+            return None
+        if (await self._grant_ref(self._denial_key(key)).get()).exists:
+            # A legacy process may have written over the original tombstone.
+            # Never expose the revived credentials; erase them again atomically.
+            await self.revoke_grant(key)
+            return None
+        return snapshot
+
+    async def grant_version(self, key):
+        await self.setup_collection(collection=UPSTREAM_COLLECTION)
+        snapshot = await self._live_snapshot(key)
+        return snapshot.update_time if snapshot else None
 
     async def revoke_grant(self, key, *, expected_version=None):
         """Expected version is required for automatic invalid_grant cleanup.
@@ -68,6 +88,7 @@ class RevocableFirestoreStore(FirestoreStore):
         """
         await self.setup_collection(collection=UPSTREAM_COLLECTION)
         ref = self._grant_ref(key)
+        denial = self._grant_ref(self._denial_key(key))
 
         @firestore.async_transactional
         async def revoke(transaction):
@@ -75,9 +96,17 @@ class RevocableFirestoreStore(FirestoreStore):
             data = snap.to_dict()
             if expected_version is not None and (not data or snap.update_time != expected_version):
                 return False
-            if data and data.get(_REVOKED):
-                return expected_version is None
-            transaction.set(ref, {_REVOKED: True, "delete_at": datetime.now(timezone.utc) + _TOMBSTONE_TTL})
+            marker = (await denial.get(transaction=transaction)).to_dict()
+            now = datetime.now(timezone.utc)
+            expiry = (data or {}).get("delete_at")
+            marker_expiry = (marker or {}).get("delete_at")
+            if not marker:
+                marker_expiry = max(now + _DENIAL_TTL, expiry + _TOMBSTONE_TTL) if isinstance(expiry, datetime) else now + _DENIAL_TTL
+                transaction.set(denial, {_REVOKED: True, "delete_at": marker_expiry})
+            elif isinstance(expiry, datetime) and isinstance(marker_expiry, datetime) and expiry >= marker_expiry:
+                transaction.set(denial, {_REVOKED: True, "delete_at": expiry + _TOMBSTONE_TTL})
+            if not data or not data.get(_REVOKED):
+                transaction.set(ref, {_REVOKED: True, "delete_at": now + _TOMBSTONE_TTL})
             return True
 
         return await revoke(self._client.transaction())
@@ -85,11 +114,8 @@ class RevocableFirestoreStore(FirestoreStore):
     async def _get_managed_entry(self, *, key, collection=None):
         if collection != UPSTREAM_COLLECTION:
             return await super()._get_managed_entry(key=key, collection=collection)
-        snapshot = await self._grant_ref(key).get()
-        data = snapshot.to_dict()
-        if not data or data.get(_REVOKED):
-            return None
-        return self._serialization_adapter.load_dict(data)
+        snapshot = await self._live_snapshot(key)
+        return self._serialization_adapter.load_dict(snapshot.to_dict()) if snapshot else None
 
     async def _get_managed_entries(self, *, collection, keys):
         if collection != UPSTREAM_COLLECTION:
@@ -100,12 +126,14 @@ class RevocableFirestoreStore(FirestoreStore):
         if collection != UPSTREAM_COLLECTION:
             return await super()._put_managed_entry(key=key, managed_entry=managed_entry, collection=collection)
         ref = self._grant_ref(key)
+        denial = self._grant_ref(self._denial_key(key))
         data = self._serialization_adapter.dump_dict(entry=managed_entry)
 
         @firestore.async_transactional
         async def write(transaction):
             existing = (await ref.get(transaction=transaction)).to_dict()
-            if existing and existing.get(_REVOKED):
+            marker = await denial.get(transaction=transaction)
+            if marker.exists or (existing and existing.get(_REVOKED)):
                 raise GrantRevoked("Connection authorization has ended")
             transaction.set(ref, data)
 
@@ -156,13 +184,14 @@ class _LocalRevocationProvider(RevocationProvider):
 class LocalRevocationGoogleProvider(GoogleProvider):
     """Revoke only the selected downstream authorization, not other hosts."""
 
-    def __init__(self, *, grant_store, namespace, **kwargs):
+    def __init__(self, *, grant_store, namespace, revocation_enabled=False, **kwargs):
         super().__init__(**kwargs)
         self._grant_store = grant_store
         self._grant_namespace = namespace
+        self._revocation_enabled = revocation_enabled
         # The Google provider leaves the upstream revocation endpoint unset.
         # Enable the standard *local* endpoint without configuring that URL.
-        self.revocation_options = RevocationOptions(enabled=True)
+        self.revocation_options = RevocationOptions(enabled=revocation_enabled)
 
     def _grant_key(self, upstream_id):
         return prefix_key(upstream_id, self._grant_namespace)
@@ -185,6 +214,8 @@ class LocalRevocationGoogleProvider(GoogleProvider):
         await self._jti_mapping_store.delete(key=payload["jti"])
 
     async def revoke_token(self, token):
+        if not self._revocation_enabled:
+            raise PermissionError("Connection revocation is not enabled")
         use = "refresh" if isinstance(token, RefreshToken) else "access"
         ref = await self._connection_ref(token.token, use, token.client_id)
         if ref is None:
@@ -226,7 +257,7 @@ class LocalRevocationGoogleProvider(GoogleProvider):
         except TokenError as exc:
             # The SDK wraps an explicit upstream OAuth invalid_grant in
             # TokenError. Other local errors or transient failures are not proof.
-            if isinstance(exc.__cause__, OAuthError) and exc.__cause__.error == "invalid_grant":
+            if self._revocation_enabled and isinstance(exc.__cause__, OAuthError) and exc.__cause__.error == "invalid_grant":
                 if await self._grant_store.revoke_grant(key, expected_version=version):
                     await self._forget_presented_token(refresh_token, payload)
             raise
@@ -249,7 +280,7 @@ class LocalRevocationGoogleProvider(GoogleProvider):
         try:
             return await super()._try_transparent_refresh(upstream_token_set)
         except OAuthError as exc:
-            if exc.error == "invalid_grant":
+            if self._revocation_enabled and exc.error == "invalid_grant":
                 await self._grant_store.revoke_grant(key, expected_version=version)
             raise
 
@@ -287,6 +318,11 @@ class LocalRevocationGoogleProvider(GoogleProvider):
 
     def get_routes(self, mcp_path=None):
         routes = super().get_routes(mcp_path)
+        # Guard-only revisions must still read and enforce existing markers,
+        # but advertise no revocation endpoint and create no new markers from
+        # Google refresh failures until the separately reviewed activation.
+        if not self._revocation_enabled:
+            return routes
         local_revoke = Route("/revoke", methods=["POST", "OPTIONS"], endpoint=CORSMiddleware(
             RequestBodyLimitMiddleware(request_response(self._handle_local_revocation), DEFAULT_MAX_REQUEST_BODY_SIZE),
             allow_origins=["*"], allow_methods=["POST", "OPTIONS"], allow_headers=[MCP_PROTOCOL_VERSION_HEADER]))

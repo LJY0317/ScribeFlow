@@ -175,9 +175,13 @@ def create_server():
     # challenge could request the granted profile scope from that registration.
     required_scopes = ["openid", _GOOGLE_EMAIL, _GOOGLE_PROFILE,
                        DRIVE_SCOPE]
+    revocation_mode = os.environ.get("SCRIBEFLOW_OAUTH_LOCAL_REVOCATION", "0")
+    if revocation_mode not in {"0", "1"}:
+        raise ValueError("SCRIBEFLOW_OAUTH_LOCAL_REVOCATION must be 0 or 1")
     auth = LocalRevocationGoogleProvider(
         grant_store=oauth_store,
         namespace=_oauth_namespace(client_id, origin),
+        revocation_enabled=revocation_mode == "1",
         client_id=client_id,
         client_secret=client_secret,
         base_url=origin,

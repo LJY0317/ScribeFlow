@@ -181,6 +181,43 @@ esac
         self.assertIn("missing or invalid", result.stderr)
         self.assertEqual(calls, [])
 
+    def test_oauth_activation_requires_guarded_inventory_and_exact_checkpoint(self):
+        with patch.dict(os.environ, {"GCP_PROJECT": "example-project"}):
+            spec = importlib.util.spec_from_file_location("activation_resources", self.scripts / "cloud-run-resources.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        image = "ghcr.io/example/scribeflow@sha256:" + "b" * 64
+        digest = "cache.example/ghcr.io/example/scribeflow@sha256:" + "c" * 64
+        self.service["spec"]["template"]["spec"]["containers"][0]["image"] = image
+        target = (self.service, "us-central1", "scribeflow-transcribe", image)
+        baseline = self.root / "checkpoint.json"
+        checkpoint = {"phase":"verified_current_baseline", "project":"example-project", "gateway":"scribeflow-mcp",
+                      "worker":"scribeflow-transcribe", "gateway_region":"asia-northeast3", "worker_region":"us-central1",
+                      "gateway_revision":"current", "image":image}
+        baseline.write_text(json.dumps(checkpoint))
+        self.release_status.write_text(json.dumps({"production_ready":False,
+            "primary_verification":{"image":image,"ci_run":123},
+            "oauth_activation_review":{"authorized":True,"emulator_verified":True,"ci_run":123,
+                                       "guard_revision":"current","guard_digest":digest,"image":image}}))
+        ready = {"metadata":{"name":"current"},"status":{"imageDigest":digest}}
+        legacy = {"metadata":{"name":"old"},"status":{"imageDigest":digest.replace("c" * 64,"a" * 64)}}
+        with patch.object(module,"selected_target",return_value=target), patch.object(module,"rollout_plan") as rollout, \
+             patch.object(module,"query",return_value=[ready,legacy]) as query, patch.object(module,"mutate") as mutate:
+            with self.assertRaises(SystemExit):
+                module.oauth_activation_plan(True,baseline=baseline)
+            mutate.assert_not_called()
+            query.return_value=[ready]
+            module.oauth_activation_plan(baseline=baseline)
+            mutate.assert_not_called()
+            module.oauth_activation_plan(True,baseline=baseline)
+            mutate.assert_called_once_with("run","services","update","scribeflow-mcp","--region=asia-northeast3",
+                                           "--update-env-vars=SCRIBEFLOW_OAUTH_LOCAL_REVOCATION=1")
+            mutate.reset_mock()
+            baseline.write_text(json.dumps({**checkpoint,"gateway_revision":"old"}))
+            with self.assertRaises(SystemExit):
+                module.oauth_activation_plan(True,baseline=baseline)
+            mutate.assert_not_called()
+
     def test_default_updates_only_images_at_existing_regions(self):
         result, calls = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)

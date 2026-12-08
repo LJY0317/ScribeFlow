@@ -128,6 +128,60 @@ def rollout_plan(expected=None):
     print("Read-only preflight only. Registry availability and actual rollback remain to be verified.")
 
 
+def oauth_activation_plan(apply=False, *, baseline=None):
+    """Activate local revocation only from a reviewed, guard-only deployment.
+
+    The default is read-only. All legacy revisions must already have been
+    retired after a verified guard rollout; deleting them is a separate
+    operator action. A guard-only revision is the subsequent rollback target.
+    """
+    try:
+        release = json.loads(Path(__file__).with_name("cloud-release-status.json").read_text())
+        checkpoint = json.loads(Path(baseline).read_text())
+    except (OSError, TypeError, ValueError):
+        sys.exit("OAuth activation requires a reviewed release and private recovery checkpoint.")
+    review = release.get("oauth_activation_review", {})
+    service, worker_region, job, image = selected_target()
+    gateway_region = region(service)
+    current = service.get("status", {}).get("latestReadyRevisionName")
+    digest = review.get("guard_digest", "")
+    primary = release.get("primary_verification", {})
+    if (review.get("authorized") is not True or review.get("emulator_verified") is not True
+            or not isinstance(review.get("ci_run"), int) or review["ci_run"] <= 0
+            or review["ci_run"] != primary.get("ci_run")
+            or not re.fullmatch(r"ghcr\.io/[^@]+@sha256:[a-f0-9]{64}", image)
+            or review.get("image") != image or primary.get("image") != image
+            or not current or review.get("guard_revision") != current
+            or not re.fullmatch(r"[^\s]+@sha256:[a-f0-9]{64}", digest)):
+        sys.exit("OAuth activation blocked: exact verified guard image, revision, digest and CI review required.")
+    expected = {"phase": "verified_current_baseline", "project": PROJECT,
+                "gateway": SERVICE, "worker": job, "gateway_region": gateway_region,
+                "worker_region": worker_region, "gateway_revision": current, "image": image}
+    if any(checkpoint.get(k) != v for k, v in expected.items()):
+        sys.exit("OAuth activation blocked: recovery checkpoint does not match current guard revision.")
+    containers = service["spec"]["template"]["spec"]["containers"]
+    mode = [e for e in containers[0].get("env", []) if e.get("name") == "SCRIBEFLOW_OAUTH_LOCAL_REVOCATION"]
+    if len(containers) != 1 or len(mode) > 1 or (mode and mode[0].get("value") != "0"):
+        sys.exit("OAuth activation requires a guard-only Gateway (mode absent or 0).")
+    rollout_plan((gateway_region, worker_region, job, image))
+    revisions = query("run", "revisions", "list", f"--service={SERVICE}", f"--region={gateway_region}")
+    if (not any(r.get("metadata", {}).get("name") == current for r in revisions)
+            or any(r.get("status", {}).get("imageDigest") != digest for r in revisions)):
+        sys.exit("OAuth activation blocked: retire all unguarded revisions after live guard verification.")
+    # Recheck the target immediately before the only permitted mutation.
+    fresh, fresh_region, fresh_job, fresh_image = selected_target()
+    if (fresh_region, fresh_job, fresh_image) != (worker_region, job, image) or fresh.get("spec") != service.get("spec") or fresh.get("status", {}).get("traffic") != service.get("status", {}).get("traffic") or fresh.get("status", {}).get("latestReadyRevisionName") != current:
+        sys.exit("OAuth activation blocked: deployment changed during preflight.")
+    print(f"Verified guard-only revision {current}; all retained revisions use its guarded image.")
+    print("Keep this revision as the rollback target. Never route traffic to an older unguarded image.")
+    if apply:
+        mutate("run", "services", "update", SERVICE, f"--region={gateway_region}",
+               "--update-env-vars=SCRIBEFLOW_OAUTH_LOCAL_REVOCATION=1")
+        print("Local OAuth revocation enabled; verify new revision, OAuth discovery and existing connections.")
+    else:
+        print("Dry run: no Cloud resources changed.")
+
+
 def native_profile_config():
     """Validate the operator-selected, existing private profile store."""
     bucket = os.environ.get("SCRIBEFLOW_PROFILE_BUCKET", "")
@@ -493,6 +547,12 @@ if __name__ == "__main__":
         rollout_plan()
     elif len(sys.argv) == 6 and sys.argv[1] == "rollout-check":
         rollout_plan(sys.argv[2:])
+    elif len(sys.argv) >= 2 and sys.argv[1] == "oauth-activate":
+        parser = argparse.ArgumentParser(description="Activate reviewed local OAuth revocation; default dry run.")
+        parser.add_argument("--apply", action="store_true")
+        parser.add_argument("--baseline", required=True)
+        options = parser.parse_args(sys.argv[2:])
+        oauth_activation_plan(options.apply, baseline=options.baseline)
     elif sys.argv[1:] == ["native-profile-config"]:
         native_profile_config()
     elif sys.argv[1:] == ["native-migration-plan"]:
@@ -519,4 +579,4 @@ if __name__ == "__main__":
               verified_revision=options.verified_revision,
               keep_revisions=options.keep_revision, registry=options.registry)
     else:
-        sys.exit("Usage: cloud-run-resources.py release-gate|primary-update-gate CURRENT_IMAGE TARGET_IMAGE|target|rollout-plan|rollout-check GATEWAY_REGION WORKER_REGION JOB IMAGE|native-profile-config|native-migration-plan|inventory|retention|require-idle-worker REGION JOB|disconnect-all [--apply --google-grant-revoked]|prune [--apply] [--registry] [--baseline PATH --verified-revision NAME --keep-revision NAME]")
+        sys.exit("Usage: cloud-run-resources.py release-gate|primary-update-gate CURRENT_IMAGE TARGET_IMAGE|target|rollout-plan|rollout-check GATEWAY_REGION WORKER_REGION JOB IMAGE|oauth-activate --baseline PATH [--apply]|native-profile-config|native-migration-plan|inventory|retention|require-idle-worker REGION JOB|disconnect-all [--apply --google-grant-revoked]|prune [--apply] [--registry] [--baseline PATH --verified-revision NAME --keep-revision NAME]")
