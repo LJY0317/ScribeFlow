@@ -76,11 +76,18 @@ class LocalOAuthTests(unittest.IsolatedAsyncioTestCase):
         self.store = RevocableFirestoreStore(client=self.db.client)
         self.other_store = RevocableFirestoreStore(client=self.db.client)
         self.namespace = "synthetic-namespace"
+        self.initialize_providers()
+
+    def initialize_providers(self):
         self.encryption = Fernet.generate_key()
         self.auth = self.provider(self.store)
         self.other_auth = self.provider(self.other_store)
         self.auth.get_routes("/mcp")
         self.other_auth.get_routes("/mcp")
+
+    async def raw_document(self, collection, key):
+        _, raw = self.db.docs[(collection, key)]
+        return raw
 
     def provider(self, store):
         encrypted = FernetEncryptionWrapper(key_value=PrefixKeysWrapper(store, self.namespace),
@@ -135,7 +142,7 @@ class LocalOAuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.other_store.revoke_grant(key))
         self.assertIsNone(await self.other_store.get(key, collection=UPSTREAM_COLLECTION))
         self.assertIsNone(await self.other_store.grant_version(key))
-        _, raw = self.db.docs[(UPSTREAM_COLLECTION, key)]
+        raw = await self.raw_document(UPSTREAM_COLLECTION, key)
         self.assertEqual(set(raw), {"scribeflow_revoked", "delete_at"})
         self.assertGreater(raw["delete_at"], datetime.now(timezone.utc))
         with self.assertRaises(GrantRevoked):
