@@ -27,6 +27,7 @@ from .engine import (
     SUPPORTED_AUDIO_SUFFIXES,
     clock,
     configured_model,
+    model_provider,
     hash_file,
     transcribe_file,
 )
@@ -222,6 +223,7 @@ def transcribe(
     output_format: str = "txt",
     source_filename: str | None = None,
     retain_chunks: bool = True,
+    model: str | None = None,
 ) -> dict:
     """Create exactly one adjacent TXT or Markdown file; preserve failed jobs for retry."""
     keywords, prompt = normalize_transcription_context(keywords, prompt)
@@ -236,7 +238,7 @@ def transcribe(
         or not re.fullmatch(r"[A-Za-z0-9_-]{10,}", transcript_file_id)
     ):
         raise ValueError("A Drive transcript file ID requires remote replacement mode")
-    model = configured_model()
+    model = model or configured_model()
     keep_failed = retain_failed_cache()
     cache = cache_root()
     cache.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -247,6 +249,7 @@ def transcribe(
             replace_existing=replace_existing, transcript_file_id=transcript_file_id,
             language=language, keywords=keywords, prompt=prompt,
             chunk_seconds=chunk_seconds, overlap_seconds=overlap_seconds,
+            **({"model": model} if model != configured_model() else {}),
         )
     paths = paths_for(source, output, output_format=output_format)
     # Default TXT and Markdown are one logical output, not two billable jobs.
@@ -348,7 +351,7 @@ def _transcribe_locked(
                     source_filename=source_filename or manifest["source_filename"],
                     source_size_bytes=manifest["source_size"],
                     duration_seconds=manifest["duration_seconds"],
-                    provider="OpenAI",
+                    provider=model_provider(manifest["model"]),
                     model_id=manifest["model"],
                     completed_at=datetime.now(timezone.utc),
                     detected_languages=detected_languages,

@@ -21,7 +21,7 @@ from typing import Any
 
 from .cloud_run import (
     _FILE_ID, CloudRunJobs, normalize_language, normalize_output_format,
-    normalize_transcription_context,
+    normalize_transcription_context, normalize_transcription_model,
 )
 
 COLLECTION = "scribeflow_job_claims"
@@ -275,12 +275,14 @@ class DeduplicatingCloudRunJobs:
         self, key: str, claim: dict, file_id: str,
         keywords: tuple[str, ...], prompt: str, language: str, replace_existing: bool,
         drive_envelope: str, transcript_file_id: str = "", output_format: str = "txt",
+        model: str = "",
     ) -> dict:
         # If Cloud Run accepted this request but its response was lost, the
         # claim stays pending. This is intentionally not auto-retried.
         result = self.backend.start(
             file_id, keywords=keywords, prompt=prompt, language=language,
             replace_existing=replace_existing,
+            **({"model": model} if model else {}),
             **({"output_format": output_format} if output_format != "txt" else {}),
             **({"transcript_file_id": transcript_file_id} if transcript_file_id else {}),
             drive_envelope=drive_envelope, owner=claim["fields"]["owner"]["stringValue"],
@@ -298,7 +300,7 @@ class DeduplicatingCloudRunJobs:
         self, file_id: str, keywords: list[str] | tuple[str, ...] | None = None,
         prompt: str = "", retry: bool = False, language: str = "auto",
         *, owner: str, drive_envelope: str, replace_existing: bool = False,
-        transcript_file_id: str = "", output_format: str = "txt",
+        transcript_file_id: str = "", output_format: str = "txt", model: str = "",
     ) -> dict:
         if not isinstance(file_id, str) or not _FILE_ID.fullmatch(file_id):
             raise ValueError("A valid Google Drive file ID is required")
@@ -307,12 +309,13 @@ class DeduplicatingCloudRunJobs:
         normalized, prompt = normalize_transcription_context(keywords, prompt)
         language = normalize_language(language)
         output_format = normalize_output_format(output_format)
+        model = normalize_transcription_model(model, prompt)
         if not isinstance(retry, bool):
             raise ValueError("retry must be a boolean")
         def submit(claim: dict) -> dict:
             return self._submit(
                 key, claim, file_id, normalized, prompt, language, replace_existing, drive_envelope,
-                transcript_file_id, output_format,
+                transcript_file_id, output_format, model,
             )
 
         key = hashlib.sha256(file_id.encode("utf-8")).hexdigest()

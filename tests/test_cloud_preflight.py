@@ -151,6 +151,29 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(any(" update " in c or " deploy " in c for c in calls))
 
+    def test_reviewed_primary_update_requires_exact_immutable_pair(self):
+        previous = "ghcr.io/example/scribeflow@sha256:" + "a" * 64
+        candidate = "ghcr.io/example/scribeflow@sha256:" + "b" * 64
+        self.release_status.write_text(json.dumps({
+            "production_ready": False, "blockers": ["pending full release"],
+            "primary_verification": {"image": previous},
+            "compatible_primary_update": {
+                "from_image": previous, "to_image": candidate,
+                "authorized": True, "ci_run": 123,
+            },
+        }))
+        command = ["python3", str(self.scripts / "cloud-run-resources.py")]
+        env = {**os.environ, "GCP_PROJECT": "example-project"}
+        for args, allowed in (
+            (["primary-update-gate", previous, candidate], True),
+            (["primary-update-gate", candidate, previous], False),
+            (["primary-update-gate", previous, IMAGE], False),
+            (["release-gate"], False),
+        ):
+            with self.subTest(args=args):
+                result = subprocess.run(command + args, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, allowed, result.stderr)
+
     def test_missing_release_status_fails_closed(self):
         self.release_status.unlink()
         result, calls = self.run_script("deploy-cloud-run.sh")

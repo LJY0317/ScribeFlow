@@ -72,6 +72,13 @@ done
 gcloud projects remove-iam-policy-binding "$GCP_PROJECT" \
   --member="serviceAccount:$WORKER" --role=roles/datastore.user \
   --condition="expression=resource.name==\"projects/${GCP_PROJECT}/databases/scribeflow-oauth\",title=scribeflow-worker-results" >/dev/null 2>&1 || true
+# Optional app-owned Gemini prediction role (not a shared AI administrator role).
+if gcloud iam roles describe ScribeFlowModelPredictor --project="$GCP_PROJECT" >/dev/null 2>&1; then
+  gcloud projects remove-iam-policy-binding "$GCP_PROJECT" \
+    --member="serviceAccount:$WORKER" --role="projects/$GCP_PROJECT/roles/ScribeFlowModelPredictor" \
+    --condition=None >/dev/null 2>&1 || true
+  gcloud iam roles delete ScribeFlowModelPredictor --project="$GCP_PROJECT" --quiet
+fi
 # Revoke this app's access, but preserve the user's OpenAI API key secret.
 # An explicit name also supports resuming an earlier partial uninstall.
 openai_secrets="$(while IFS='|' read -r kind location name image detail rest; do

@@ -29,6 +29,15 @@ def normalize_language(language: str) -> str:
     return language
 
 
+def normalize_transcription_model(model: str = "", prompt: str = "") -> str:
+    from .gemini_transcribe import MODEL as GEMINI_MODEL
+    if model not in ("", "gpt-transcribe", GEMINI_MODEL):
+        raise ValueError("Select gpt-transcribe or gemini-3.5-transcribe")
+    if model == GEMINI_MODEL and prompt:
+        raise ValueError("Use keywords rather than prompt for Gemini transcription")
+    return model
+
+
 def normalize_transcription_context(
     keywords: list[str] | tuple[str, ...] | None = None,
     prompt: str = "",
@@ -101,7 +110,7 @@ class CloudRunJobs:
         self, file_id: str, keywords: list[str] | tuple[str, ...] | None = None,
         prompt: str = "", language: str = "auto", *, owner: str, drive_envelope: str,
         replace_existing: bool = False, transcript_file_id: str = "",
-        output_format: str = "txt",
+        output_format: str = "txt", model: str = "",
     ) -> dict:
         """Queue one job with optional vocabulary/context; no audio in gateway."""
         if not _FILE_ID.fullmatch(file_id):
@@ -111,7 +120,10 @@ class CloudRunJobs:
         terms, context = normalize_transcription_context(keywords, prompt)
         language = normalize_language(language)
         output_format = normalize_output_format(output_format)
+        model = normalize_transcription_model(model, context)
         variables = [{"name": "SCRIBEFLOW_SOURCE_FILE_ID", "value": file_id}]
+        if model:
+            variables.append({"name": "SCRIBEFLOW_REQUEST_MODEL", "value": model})
         if terms:
             variables.append({
                 "name": "SCRIBEFLOW_KEYWORDS_JSON",

@@ -112,6 +112,40 @@ class LosslessAudioTests(unittest.TestCase):
             self.assertEqual(manifest["encoding"], "original")
             self.assertEqual(len(manifest["chunks"]), 1)
 
+    def test_gemini_provider_preserves_original_bytes_and_uses_native_config(self):
+        from google.genai import types
+        from scribeflow.gemini_transcribe import MODEL
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = self.make_audio(root, ".m4a", duration=3)
+            original = source.read_bytes()
+            response = types.GenerateContentResponse(candidates=[types.Candidate(
+                finish_reason="STOP",
+                content=types.Content(parts=[types.Part(
+                    text="테스트 결과",
+                    audio_transcription=types.Transcription(text="테스트 결과", language_code="ko-KR"),
+                )]),
+            )])
+            with patch("scribeflow.engine.get_api_key") as key, \
+                 patch("scribeflow.gemini_transcribe.create_client") as create:
+                generate = create.return_value.models.generate_content
+                generate.return_value = response
+                transcribe_file(source, root / "output", model=MODEL, language="ko", keywords=("OAuth",))
+                key.assert_not_called()
+                generate.assert_called_once()
+                request = generate.call_args.kwargs
+                self.assertEqual(request["model"], MODEL)
+                self.assertEqual(request["contents"][0].inline_data.data, original)
+                config = request["config"].audio_transcription_config
+                self.assertEqual(config.mode.value, "VERBATIM")
+                self.assertEqual(config.language_codes, ["ko"])
+                self.assertEqual(config.custom_vocabulary, ["OAuth"])
+                cached = json.loads((root / "output" / "transcripts" / "0001.json").read_text())
+                self.assertEqual(cached, {"text": "테스트 결과", "languages": ["ko-KR"]})
+                transcribe_file(source, root / "output", model=MODEL, language="ko", keywords=("OAuth",))
+                generate.assert_called_once()
+            self.assertEqual(source.read_bytes(), original)
+
     def test_auto_language_omits_api_language_hint(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

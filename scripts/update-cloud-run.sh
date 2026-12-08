@@ -4,10 +4,12 @@ set -euo pipefail
 
 : "${GCP_PROJECT:?Set GCP_PROJECT to the existing Cloud project ID}"
 dry_run=false
+primary_update=false
 for arg in "$@"; do
   case "$arg" in
     --dry-run) dry_run=true ;;
-    *) echo "Usage: $0 [--dry-run]" >&2; exit 2 ;;
+    --primary-update) primary_update=true ;;
+    *) echo "Usage: $0 [--dry-run] [--primary-update]" >&2; exit 2 ;;
   esac
 done
 
@@ -29,7 +31,11 @@ if "$dry_run"; then
   exit 0
 fi
 
-python3 "$(dirname "$0")/cloud-run-resources.py" release-gate
+if "$primary_update"; then
+  python3 "$(dirname "$0")/cloud-run-resources.py" primary-update-gate "$gateway_image" "$IMAGE"
+else
+  python3 "$(dirname "$0")/cloud-run-resources.py" release-gate
+fi
 python3 "$(dirname "$0")/cloud-run-resources.py" rollout-check "$gateway_region" "$worker_region" "$job" "$gateway_image"
 # These are sequential image-only updates, not an atomic migration of
 # incompatible OAuth/Worker protocols. Do not submit new jobs during update.

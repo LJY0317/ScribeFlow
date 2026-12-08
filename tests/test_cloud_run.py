@@ -41,6 +41,17 @@ class CloudRunTests(unittest.TestCase):
         ])
         self.assertEqual(payload["overrides"]["timeout"], "2700s")
 
+    def test_explicit_model_is_forwarded_only_to_the_selected_job(self):
+        self.session.request.return_value = self._response({"name": self.prefix + "abcdef"})
+        self.start("testfile_" + "a" * 22, model="gemini-3.5-transcribe")
+        env = self.session.request.call_args.kwargs["json"]["overrides"]["containerOverrides"][0]["env"]
+        self.assertIn({"name":"SCRIBEFLOW_REQUEST_MODEL","value":"gemini-3.5-transcribe"}, env)
+        self.session.request.reset_mock()
+        for options in ({"model":"unreviewed"}, {"model":"gemini-3.5-transcribe","prompt":"context"}):
+            with self.assertRaises(ValueError):
+                self.start("testfile_" + "a" * 22, **options)
+        self.session.request.assert_not_called()
+
     def test_markdown_format_is_forwarded_without_changing_txt_default(self):
         self.session.request.return_value = self._response({
             "name": self.prefix + "abcdef"

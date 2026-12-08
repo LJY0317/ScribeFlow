@@ -1,6 +1,6 @@
 # ScribeFlow 원격 설치 · 사용 · 완전 제거
 
-Google Cloud Run에 개인용 MCP 서버와 요청당 실행되는 음성 전사 Job을 배포합니다. ChatGPT에서 **Google OAuth**로 로그인하고 Google Drive 음성 파일 ID를 전달하면, OpenAI API가 음성을 전사하여 **원본과 같은 Drive 폴더에 TXT 또는 Markdown**을 만듭니다. 서버는 유휴 시 인스턴스가 0개로 줄어듭니다. **설정 후에는 맥북을 켜둘 필요도, 다른 PC에 ScribeFlow를 설치할 필요도 없습니다.**
+Google Cloud Run에 개인용 MCP 서버와 요청당 실행되는 음성 전사 Job을 배포합니다. ChatGPT에서 **Google OAuth**로 로그인하고 Google Drive 음성 파일 ID를 전달하면, 선택한 OpenAI 또는 Google 전사 API가 음성을 전사하여 **원본과 같은 Drive 폴더에 TXT 또는 Markdown**을 만듭니다. 서버는 유휴 시 인스턴스가 0개로 줄어듭니다. **설정 후에는 맥북을 켜둘 필요도, 다른 PC에 ScribeFlow를 설치할 필요도 없습니다.**
 
 필요한 것: Google 계정, 결제가 연결된 Google Cloud 프로젝트, [OpenAI API 키](https://platform.openai.com/api-keys), Google Drive, 사용자 지정 MCP를 지원하는 ChatGPT 계정. Google Cloud와 OpenAI API는 별도 과금합니다. **Google Cloud 예산 알림은 지출을 자동 차단하는 하드캡이 아닙니다.**
 
@@ -140,6 +140,21 @@ Google Docs·Sheets·Slides 편집 및 파일 형식 변환은 기존 Google Dri
 - 원본 폴더에 선택 형식의 동명 전사문이 없으면 Drive에서 이름과 원본 SHA-256이 일치하는 후보 한 개만 갱신합니다. 여러 후보 또는 이름이 바뀐 파일은 `transcript_file_id`로 지정하세요. 원격 MCP에서는 원본 폴더에 접근할 수 없어도 원본을 다운로드하고 지정한 전사문을 편집할 수 있으면 재전사 가능합니다.
 - `get_transcription_status(operation)`: 실행 상태(`running` / `completed` / `failed`)와 종료 결과(`result`, 실제 `output_format`, `transcript_file_id`, `transcript_url`, `model`, 자동 갱신 시 `previous_model` 또는 `error_code`)를 조회합니다. 결과가 보관되지 않은 이전 실행이나 강제 종료에서는 상태만 반환할 수 있습니다. 조회는 새 전사를 시작하지 않습니다.
 
+### Gemini 전사 모델 선택
+
+기본값은 `gpt-transcribe`입니다. Google 관리형 Gemini API를 사용하려면 같은 Cloud 프로젝트에서 `aiplatform.googleapis.com`을 활성화하고, 기존 Worker 서비스 계정에 [`aiplatform.endpoints.predict` 권한](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/access-control)을 부여합니다. 별도 모델 배포, API 키 또는 상시 서버는 필요하지 않습니다. 범용 AI 관리자 권한 대신 필요한 예측 권한만 가진 앱 전용 역할을 사용합니다.
+
+```bash
+gcloud services enable aiplatform.googleapis.com --project="$GCP_PROJECT"
+gcloud iam roles create ScribeFlowModelPredictor --project="$GCP_PROJECT" \
+  --title="ScribeFlow model prediction" --permissions=aiplatform.endpoints.predict --stage=GA
+gcloud projects add-iam-policy-binding "$GCP_PROJECT" \
+  --member="serviceAccount:scribeflow-worker@$GCP_PROJECT.iam.gserviceaccount.com" \
+  --role="projects/$GCP_PROJECT/roles/ScribeFlowModelPredictor" --condition=None
+```
+
+같은 역할이 이미 존재하면 권한을 확인하고 재사용합니다. 완전 제거 시 해당 앱 전용 역할과 바인딩도 제거합니다. `transcribe_audio(..., model="gemini-3.5-transcribe")`를 호출하면 별도 모델명 TXT·MD에 저장합니다. 원본 OpenAI 전사문을 교체하는 것은 명시적인 `retranscribe_audio` 요청만 허용합니다. Google SDK 3.8 이상, Python 3.11 이상을 사용하며 Cloud Run은 기존 런타임 서비스 계정 인증을 이용합니다. 로컬 사용은 `scribeflow[gemini]`와 적절한 ADC 및 `GOOGLE_CLOUD_PROJECT`가 필요합니다. 현재 구현은 VERBATIM·언어·키워드와 기존 구간 타임코드를 지원합니다. 화자 분리, 단어 단위 타임스탬프, SMART 편집은 아직 노출하지 않습니다.
+
 **모델 변경(관리자용):** Cloud Run 콘솔에서 `scribeflow-transcribe` Job의 환경변수 `SCRIBEFLOW_TRANSCRIPTION_MODEL`에 해당 OpenAI 전사 API에서 사용할 모델 ID를 설정합니다. 기본값은 `gpt-transcribe`입니다. 현재 SDK의 전사 API·언어 및 키워드 매개변수와 호환되는 모델을 지정하세요. 고정 스냅샷 ID가 제공되면 직접 설정할 수 있습니다. 다음 실행부터 적용되며 모델 변경 자체로 전체 Drive를 갱신하지 않습니다. 사용자가 특정 파일의 전사를 요청하면 공통 정책에서 명시한 상위 모델 관계를 확인해 갱신합니다. 알려지지 않은 모델 변경은 품질 확인 후 명시적으로 재전사를 요청하세요. 모델 ID와 스냅샷이 같은 전사본의 내부 변경 이력은 TXT에서 판별할 수 없습니다.
 
 **Drive 파일 식별:** 원격 MCP와 로컬 CLI는 같은 공식 Drive MCP 코드를 사용합니다. 원본 ID, 실제 부모 ID, 기존 전사문 ID를 사용하며 이름만으로 중복 파일을 선택하지 않습니다. 선택된 원본의 SHA-256을 직접 계산하고 ETag로 원본 및 갱신 대상의 변경 여부를 확인합니다. REST 또는 rclone 대체 경로는 없습니다.
@@ -176,7 +191,7 @@ bash scripts/update-cloud-run.sh
 python3 scripts/cloud-run-resources.py rollout-plan
 \`\`\`
 
-이 명령은 현재 설정을 조회할 뿐 실제 롤백, GHCR 이미지의 계속 사용 가능 여부 또는 원자적 전환을 검증하지 않습니다. 순차 이미지 업데이트는 서로 호환되는 릴리스에만 사용하고 그동안 새 전사를 요청하거나 수동 실행하지 마세요. 호환되지 않는 OAuth·Worker 프로토콜의 전환은 기존 Job 및 리비전을 보존한 별도의 전환/복구 검증이 필요합니다. 실제 운영 전환이 검증되기 전에는 릴리스 제한을 해제하지 않습니다. OAuth 전환은 일반 이미지 업데이트와 별개입니다. 전환 후보부터 OAuth 클라이언트 ID와 서버 주소별로 저장 키·JWT·암호화 키·승인 상태 키를 분리합니다. 따라서 구형 비분리 저장소나 다른 클라이언트의 인증은 재사용하지 않으며, 최초 전환에서는 1회 새로 로그인해야 합니다. 같은 클라이언트·주소·시드라면 서버 재시작 후에도 동일한 저장 영역을 사용합니다. 기존 Firestore 컬렉션과 TTL 설정은 유지됩니다. 이전 저장 기록의 제거는 실제 전환 검증과 활성 작업 종료 후 별도로 수행해야 합니다. 허용 계정·OAuth·환경변수·Secret 참조·IAM·리전·CPU·메모리 설정은 그대로 유지합니다. 여러 리전에 Gateway가 있다면 `SCRIBEFLOW_REGION`으로 기존 대상 하나를 선택하세요. 이미 전사 중인 작업은 완료 후 업데이트하는 편이 좋습니다. GitHub Actions에서 새 이미지 게시가 성공한 뒤 실행합니다. 새 배포 검증 전에는 이전 이미지를 보존합니다. 검증된 전환 후에는 현재 Gateway·Worker의 구성과 불변 이미지 참조를 비공개 복구 기준으로 보존하고, 참조되지 않는 구형 리비전·인증 비밀을 정리합니다. 실제 복구 시험이 끝나기 전에는 복구 성공을 보장하지 않습니다.
+이 명령은 현재 설정을 조회할 뿐 실제 롤백, GHCR 이미지의 계속 사용 가능 여부 또는 원자적 전환을 검증하지 않습니다. 순차 이미지 업데이트는 서로 호환되는 릴리스에만 사용하고 그동안 새 전사를 요청하거나 수동 실행하지 마세요. 호환되지 않는 OAuth·Worker 프로토콜의 전환은 기존 Job 및 리비전을 보존한 별도의 전환/복구 검증이 필요합니다. 전체 릴리스 제한을 해제하지 않아도 이미 검증된 단일 계정 운영의 호환 이미지 변경은 관리자가 정확한 이전·신규 불변 이미지와 성공한 CI를 검토해 승인한 경우에만 `update-cloud-run.sh --primary-update`로 실행할 수 있습니다. 일반 설치·업데이트의 릴리스 제한은 유지합니다. OAuth 전환은 일반 이미지 업데이트와 별개입니다. 전환 후보부터 OAuth 클라이언트 ID와 서버 주소별로 저장 키·JWT·암호화 키·승인 상태 키를 분리합니다. 따라서 구형 비분리 저장소나 다른 클라이언트의 인증은 재사용하지 않으며, 최초 전환에서는 1회 새로 로그인해야 합니다. 같은 클라이언트·주소·시드라면 서버 재시작 후에도 동일한 저장 영역을 사용합니다. 기존 Firestore 컬렉션과 TTL 설정은 유지됩니다. 이전 저장 기록의 제거는 실제 전환 검증과 활성 작업 종료 후 별도로 수행해야 합니다. 허용 계정·OAuth·환경변수·Secret 참조·IAM·리전·CPU·메모리 설정은 그대로 유지합니다. 여러 리전에 Gateway가 있다면 `SCRIBEFLOW_REGION`으로 기존 대상 하나를 선택하세요. 이미 전사 중인 작업은 완료 후 업데이트하는 편이 좋습니다. GitHub Actions에서 새 이미지 게시가 성공한 뒤 실행합니다. 새 배포 검증 전에는 이전 이미지를 보존합니다. 검증된 전환 후에는 현재 Gateway·Worker의 구성과 불변 이미지 참조를 비공개 복구 기준으로 보존하고, 참조되지 않는 구형 리비전·인증 비밀을 정리합니다. 실제 복구 시험이 끝나기 전에는 복구 성공을 보장하지 않습니다.
 
 **설정 변경:** Cloud Run 콘솔 또는 해당 `gcloud run services/jobs update` 옵션을 이용해 필요한 설정만 변경합니다. 최초 설치용 스크립트의 `--reconfigure`는 설치 중단 후 복구나 의도적인 재구성에만 사용합니다.
 

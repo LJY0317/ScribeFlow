@@ -2,7 +2,7 @@
 
 [MIT License](LICENSE) · [원격 설치 및 완전 제거](docs/cloud-run.md) · [저비용 클라우드 운영](docs/cloud-run.md#저비용-운영-구성)
 
-다양한 언어의 긴 녹음을 OpenAI `gpt-transcribe` 모델로 전사하는 오픈소스 프로젝트입니다. **로컬 CLI** 또는 **Google Cloud Run에 배포한 개인용 Remote MCP 서버**로 사용할 수 있습니다. 최종 산출물은 원본 오디오 옆에 저장되는 같은 이름의 `.txt`(기본값) 또는 `.md` 파일 하나입니다. 전사문 끝에는 원본과 전사 작업의 정보를 기록합니다.
+다양한 언어의 긴 녹음을 OpenAI `gpt-transcribe`(기본) 또는 Google `gemini-3.5-transcribe` 모델로 전사하는 오픈소스 프로젝트입니다. **로컬 CLI** 또는 **Google Cloud Run에 배포한 개인용 Remote MCP 서버**로 사용할 수 있습니다. 최종 산출물은 원본 오디오 옆에 저장되는 같은 이름의 `.txt`(기본값) 또는 `.md` 파일 하나입니다. 전사문 끝에는 원본과 전사 작업의 정보를 기록합니다.
 
 **어떤 방식을 선택해야 하나요?**
 
@@ -13,7 +13,7 @@
 
 ChatGPT 원격 전사가 목표라면 **[처음부터 배포하고, 나중에 완전히 제거하는 안내](docs/cloud-run.md)**부터 시작하세요. 별도 유료 인증 업체나 항상 켜두는 PC는 필요 없습니다. 단, Google Cloud 결제 및 OpenAI API 사용료는 별도이며, 원격 서버의 최초 연결에는 Google OAuth 인증이 필요합니다.
 
-**동작 구조:** ChatGPT·Claude·Gemini 등 Remote MCP 호스트 → Google OAuth가 적용된 Cloud Run MCP 서버 → 요청당 실행되는 Cloud Run Job → 공식 Google Drive MCP 및 gwscli로 원본·기존 전사문 확인 → 필요한 경우 OpenAI 음성인식 → 공식 Drive MCP로 TXT 또는 Markdown 저장·갱신. 서버는 유휴 상태에서 0개 인스턴스로 축소됩니다. 로컬 CLI의 Drive 전사도 같은 파일 ID 기반 처리 코드와 모델 갱신 정책을 사용합니다.
+**동작 구조:** ChatGPT·Claude·Gemini 등 Remote MCP 호스트 → Google OAuth가 적용된 Cloud Run MCP 서버 → 요청당 실행되는 Cloud Run Job → 공식 Google Drive MCP 및 gwscli로 원본·기존 전사문 확인 → 필요한 경우 선택한 음성인식 모델 → 공식 Drive MCP로 TXT 또는 Markdown 저장·갱신. 서버는 유휴 상태에서 0개 인스턴스로 축소됩니다. 로컬 CLI의 Drive 전사도 같은 파일 ID 기반 처리 코드와 모델 갱신 정책을 사용합니다.
 
 이전 REST 기반 릴리스(0.7.1)의 실제 검증: 개인 Drive와 공유받은 Drive 폴더에서 각각 기존 TXT를 휴지통으로 옮긴 뒤, **원본 M4A만 남긴 상태로 새 TXT를 생성**했습니다(2026-11-13). 별도 설치한 컴퓨터·모바일의 ChatGPT 연결 자동 승계 여부는 환경별로 확인해야 합니다.
 
@@ -113,8 +113,9 @@ scan은 파일 목록과 같은 폴더의 동명 TXT·MD를 비교합니다. 공
 
 [Cloud Run 배포 안내](docs/cloud-run.md)를 완료하면 ChatGPT에서 `ScribeFlow` MCP를 선택하고 Drive **파일 링크 또는 파일 ID**를 전달합니다. 원격 MCP는 연결된 Google 계정의 OAuth 권한으로 공식 Drive MCP를 호출합니다. 서버 측 rclone 설치는 필요 없습니다. 원격 대용량 전송에는 동일 계정으로 직접 승인한 전용 Workspace CLI 프로필이 필요합니다. 기존 원격 설치를 업데이트할 때는 [이미지 갱신 절차](docs/cloud-run.md#6-사용--시험--운영)를 사용하면 기존 Google Cloud 설정이 유지됩니다.
 
+- **모델 선택:** `transcribe_audio(file_id="...", model="gemini-3.5-transcribe")`는 Google의 전사 전용 모델을 선택하고, `녹음 (gemini-3.5-transcribe).txt`처럼 원래 전사문과 별도 파일을 만듭니다. 같은 모델의 원본 해시가 일치하는 TXT·MD는 재사용합니다. 기본 OpenAI 동작은 유지합니다. Gemini는 원문 중심 VERBATIM, 언어 힌트·키워드를 지원하며 자유 형식 `prompt`는 지원하지 않습니다. 15분 이내 구간 및 기존 용량 제한으로 무재인코딩 분할합니다. [Google API 권한 설정](docs/cloud-run.md#gemini-전사-모델-선택)이 필요합니다.
 - `transcribe_audio`는 새 녹음을 전사합니다. 기본 `output_format="txt"`이며, `output_format="md"`를 선택하면 Markdown으로 저장합니다. 같은 파일의 실행 중 작업은 재사용합니다. 완료 후 새로운 요청은 현재 Drive 상태와 Worker 모델을 다시 확인합니다. 원본 SHA-256이 일치하는 기존 TXT·MD는 위 모델 갱신 정책에 따라 재사용하거나 기존 ID에 갱신합니다. 실패한 작업 등을 다시 시도할 때 `retry=True`를 사용할 수 있습니다.
-- `retranscribe_audio`는 선택한 녹음을 현재 설정 모델로 다시 전사하고, 원본 SHA-256이 일치하는 기존 TXT 또는 선택한 Markdown(`output_format="md"`)의 내용만 갱신합니다. 같은 Drive 파일 ID와 링크가 유지됩니다. 새 전사에 OpenAI API 사용료가 발생합니다.
+- `retranscribe_audio`는 선택한 녹음을 현재 설정 모델로 다시 전사하고, 원본 SHA-256이 일치하는 기존 TXT 또는 선택한 Markdown(`output_format="md"`)의 내용만 갱신합니다. 같은 Drive 파일 ID와 링크가 유지됩니다. 새 전사에 선택한 공급자의 API 사용료가 발생합니다.
 - 기존 TXT를 다른 Google Drive 폴더로 이동한 경우에는 `retranscribe_audio(file_id="원본_음성_ID", transcript_file_id="기존_TXT_ID")`로 **기존 TXT 파일을 직접 지정**할 수 있습니다. 원본 SHA-256과 기존 TXT 말꼬리의 SHA-256이 일치해야 하며, 일치하지 않으면 전사 API를 호출하지 않습니다. 갱신 후 TXT의 파일 ID와 현재 폴더는 그대로 유지됩니다. `transcript_file_id`를 생략하면 원본 폴더를 먼저 확인합니다.
 - 원본 폴더에 선택한 형식의 동명 전사문이 없으면 Drive에서 동일 파일명과 원본 SHA-256이 일치하는 후보 한 개만 갱신합니다. 여러 후보 또는 다른 이름의 전사문은 파일 ID로 직접 지정하세요. CLI에서도 `--replace-existing --transcript-file-id ID --format md` (TXT는 `--format txt`)로 기존 파일을 지정할 수 있습니다.
 - `get_transcription_status`는 실행 상태와 결과를 조회합니다. 완료 시 실제 형식·Drive 파일 ID·URL·모델, 실패 시 오류 코드가 제공됩니다(결과 기록이 없는 이전 작업 등은 상태만 제공). 결과 ID를 기존 Google Drive 플러그인에 전달해 읽거나 변환할 수 있습니다.
@@ -132,7 +133,7 @@ scan은 파일 목록과 같은 폴더의 동명 TXT·MD를 비교합니다. 공
 - 기본 언어는 자동 감지(`auto`)입니다. 한국어 등 입력 언어가 확실하면 CLI `--language ko` 또는 MCP `language="ko"`로 힌트를 줄 수 있습니다. 자동 감지 실패를 이유로 한국어 강제 재전사나 음질 변환을 수행하지 않습니다.
 - 25MB 이하의 다중 오디오 트랙 파일은 원본 그대로 전달합니다. 분할이 필요한 다중 트랙 파일은 일부 트랙을 조용히 누락시키지 않도록 명시적으로 중단합니다.
 - 최종 사용자 폴더에는 원본 오디오와 같은 이름의 `.txt`(기본) 또는 `.md`(선택) 한 개만 추가됩니다. Markdown은 구간 표시를 `##` 제목으로 표현하며 발언 내용은 변경하지 않습니다. Drive 원본도 변경하지 않습니다.
-- 전사 시 사용자가 선택한 오디오 내용은 OpenAI API로 전송됩니다. 개인정보 및 녹음 활용 권한을 확인하세요. Google Drive 조회는 전사와 별개이며, 실제 전사 요청에 필요한 데이터만 사용합니다. 원격 전사문은 저장 복구가 필요할 때 암호화하여 제한된 기간 동안 보관하고, 정상 저장 후 본문을 제거합니다. 연결 해제에 따른 데이터 제거 및 인증 만료 처리의 운영 검증이 완료되기 전에는 새 버전을 배포하지 않습니다. 자세한 데이터 처리 및 운영 전환 조건은 [Cloud Run 운영 문서](docs/cloud-run.md)를 참고하세요.
+- 전사 시 사용자가 선택한 오디오 내용은 선택한 OpenAI 또는 Google 전사 API로 전송됩니다. 개인정보 및 녹음 활용 권한을 확인하세요. Google Drive 조회는 전사와 별개이며, 실제 전사 요청에 필요한 데이터만 사용합니다. 원격 전사문은 저장 복구가 필요할 때 암호화하여 제한된 기간 동안 보관하고, 정상 저장 후 본문을 제거합니다. 전체 정식 릴리스는 연결 해제 및 인증 수명주기 검증을 요구하며, 기존 개인 운영 환경의 호환 업데이트는 별도로 검토한 불변 이미지에 한해 허용합니다. 자세한 데이터 처리 및 운영 전환 조건은 [Cloud Run 운영 문서](docs/cloud-run.md)를 참고하세요.
 
 ## 임시 캐시와 재시도
 

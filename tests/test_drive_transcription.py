@@ -85,6 +85,32 @@ class DriveTranscriptionTests(unittest.TestCase):
         self.assertEqual(result["transcript_file_id"], self.text_id)
         self.assertEqual(result["output_format"], "md")
 
+    def test_gemini_has_separate_sibling_and_keeps_existing_openai(self):
+        gemini = "gemini-3.5-transcribe"
+        self.new_text = stamp_transcript("Gemini speech", self.sha,
+            replace(self.metadata, provider="Google", model_id=gemini)).encode()
+        self.transcribe.side_effect = lambda source, **kwargs: {
+            **self.fake_engine(source, **kwargs), "model": gemini,
+        }
+        result = self.run_drive(model=gemini)
+        self.assertEqual(result["model"], gemini)
+        self.assertEqual(self.transcribe.call_args.kwargs["model"], gemini)
+        self.create_transcript.assert_called_once_with(
+            self.folder, "sample (gemini-3.5-transcribe).txt", self.new_text, "text/plain")
+        self.update_transcript.assert_not_called()
+        self.assertIn("sample (gemini-3.5-transcribe).txt", self.sibling_transcripts.call_args_list[0].args[2])
+        self.assertNotIn("sample.txt", self.sibling_transcripts.call_args_list[0].args[2])
+        # Verified alternative of the same model is reused.
+        self.transcribe.reset_mock()
+        self.create_transcript.reset_mock()
+        self.sibling_transcripts.return_value = [dict(self.target, title="sample (gemini-3.5-transcribe).txt")]
+        self.read_transcript.return_value = self.new_text
+        result = self.run_drive(model=gemini)
+        self.assertEqual(result["status"], "skipped_existing")
+        self.assertEqual(result["model"], gemini)
+        self.transcribe.assert_not_called()
+        self.create_transcript.assert_not_called()
+
     def test_verified_other_format_is_reused_without_paid_work(self):
         self.sibling_transcripts.return_value = [self.target]
         result = self.run_drive(output_format="md")

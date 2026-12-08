@@ -14,6 +14,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from .credentials import get_api_key
+from . import gemini_transcribe
 
 MODEL = "gpt-transcribe"
 MAX_UPLOAD_BYTES = 25_000_000  # OpenAI file limit in bytes.
@@ -26,8 +27,12 @@ SUPPORTED_AUDIO_SUFFIXES = frozenset({
 def configured_model() -> str:
     model = os.environ.get("SCRIBEFLOW_TRANSCRIPTION_MODEL", "").strip() or MODEL
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]*", model):
-        raise ValueError("SCRIBEFLOW_TRANSCRIPTION_MODEL must be an OpenAI model ID")
+        raise ValueError("SCRIBEFLOW_TRANSCRIPTION_MODEL must be a model ID")
     return model
+
+
+def model_provider(model: str) -> str:
+    return "Google" if model == gemini_transcribe.MODEL else "OpenAI"
 
 
 def auto_chunk_seconds(duration: float, size_bytes: int) -> int:
@@ -313,8 +318,11 @@ def transcribe_file(
 ) -> Path:
     """Transcribe the original file when possible, otherwise stream-copy chunks."""
     model = model if model is not None else configured_model()
-    api_key = get_api_key()
-    if not api_key:
+    gemini = model == gemini_transcribe.MODEL
+    if gemini and prompt:
+        raise ValueError("Gemini transcription supports keywords, not arbitrary context prompts.")
+    api_key = None if gemini else get_api_key()
+    if not gemini and not api_key:
         raise RuntimeError(
             "API 키가 없습니다. macOS에서는 'scribeflow auth set' 명령으로 "
             "키체인에 저장하거나 OPENAI_API_KEY 환경변수를 설정하세요."
@@ -325,7 +333,7 @@ def transcribe_file(
     info = inspect_audio(source)
     if source.suffix.lower() not in SUPPORTED_AUDIO_SUFFIXES:
         raise ValueError(
-            f"OpenAI 전사 API가 지원하지 않는 파일 형식입니다: {source.suffix}. "
+            f"지원하지 않는 파일 형식입니다: {source.suffix}. "
             "ScribeFlow는 손실 재인코딩을 자동으로 하지 않습니다."
         )
     if chunk_seconds is not None and chunk_seconds < 1:
@@ -336,6 +344,8 @@ def transcribe_file(
     direct = info["size_bytes"] <= MAX_UPLOAD_BYTES and (
         chunk_seconds is None or chunk_seconds >= info["duration_seconds"]
     )
+    if gemini:
+        direct = direct and info["duration_seconds"] <= gemini_transcribe.MAX_SECONDS
     if not direct and info["audio_tracks"] != 1:
         raise ValueError(
             "분할이 필요한 다중 오디오 트랙 파일은 지원하지 않습니다. "
@@ -383,6 +393,8 @@ def transcribe_file(
             seconds = chunk_seconds if chunk_seconds is not None else auto_chunk_seconds(
                 info["duration_seconds"], info["size_bytes"]
             )
+            if gemini:
+                seconds = min(seconds, gemini_transcribe.MAX_SECONDS - 5)
             # Validate the complete split off to the side before touching the
             # resumable output directory. A crash during preflight cannot leave
             # audio_chunks without a manifest and permanently block retry.
@@ -433,34 +445,42 @@ def transcribe_file(
         if not (0 < audio_path.stat().st_size <= MAX_UPLOAD_BYTES):
             raise ValueError(f"{chunk.index}번 오디오 구간 크기가 유효하지 않습니다.")
         if client is None:
-            from openai import OpenAI
-            # An ambiguous upload/response must not silently start another paid request.
-            client = OpenAI(api_key=api_key, max_retries=0)
+            if gemini:
+                client = gemini_transcribe.create_client()
+            else:
+                from openai import OpenAI
+                # Do not retry an ambiguous paid request.
+                client = OpenAI(api_key=api_key, max_retries=0)
         print(
             f"[{chunk.index}/{len(chunks)}] "
             f"{clock(chunk.start)}~{clock(chunk.end)} 전사 요청",
             file=sys.stderr, flush=True,
         )
-        payload = {"model": model}
-        if language != "auto":
-            payload["languages"] = [language]
-        if keywords:
-            payload["keywords"] = list(keywords)
-        if prompt:
-            payload["prompt"] = prompt
-        with audio_path.open("rb") as audio:
-            response = client.audio.transcriptions.create(file=audio, **payload)
-        text = getattr(response, "text", None)
+        if gemini:
+            text, detected_languages = gemini_transcribe.transcribe_chunk(
+                client, audio_path, language=language, keywords=keywords,
+            )
+        else:
+            payload = {"model": model}
+            if language != "auto":
+                payload["languages"] = [language]
+            if keywords:
+                payload["keywords"] = list(keywords)
+            if prompt:
+                payload["prompt"] = prompt
+            with audio_path.open("rb") as audio:
+                response = client.audio.transcriptions.create(file=audio, **payload)
+            text = getattr(response, "text", None)
+            detected_languages = [
+                detected.get("code") if isinstance(detected, dict) else getattr(detected, "code", None)
+                for detected in getattr(response, "languages", None) or ()
+            ]
         if not isinstance(text, str):
             raise RuntimeError("API에서 텍스트 결과를 받지 못했습니다.")
-        detected_languages = []
-        for detected in getattr(response, "languages", None) or ():
-            code = (
-                detected.get("code") if isinstance(detected, dict)
-                else getattr(detected, "code", None)
-            )
-            if isinstance(code, str) and re.fullmatch(r"[A-Za-z]+(?:-[A-Za-z0-9]+)*", code):
-                detected_languages.append(code)
+        detected_languages = [
+            code for code in detected_languages
+            if isinstance(code, str) and re.fullmatch(r"[A-Za-z]+(?:-[A-Za-z0-9]+)*", code)
+        ]
         # Keep the language result and text in the same atomic cache write.
         write_text_atomic(result_path, json.dumps(
             {"text": text.strip(), "languages": detected_languages}, ensure_ascii=False,

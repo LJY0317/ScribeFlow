@@ -9,6 +9,7 @@ from pathlib import Path
 from .cloud_run import normalize_output_format
 from .drive_mcp import DriveMCP, quote_query
 from .engine import SUPPORTED_AUDIO_SUFFIXES, configured_model
+from .gemini_transcribe import MODEL as GEMINI_MODEL
 from .linked_drive import can_add_to_folder
 from .pipeline import transcribe
 from .provenance import can_upgrade_transcript, source_fingerprint, transcript_model
@@ -177,7 +178,7 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
                      output_format: str = "txt", replace_existing: bool = False,
                      transcript_file_id: str = "", output_name: str | None = None,
                      elicitation_handler=None, binary_transfer=None, publish_callback=None,
-                     before_inference=None, **hints) -> dict:
+                     before_inference=None, model: str | None = None, **hints) -> dict:
     """One official Google MCP workflow for local and remote transcription."""
     output_format = normalize_output_format(output_format)
     drive = DriveMCP(credential, elicitation_handler=elicitation_handler, binary_transfer=binary_transfer)
@@ -189,11 +190,15 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
     if not source.get("etag"):
         raise DriveTranscriptionError("missing_etag", "Google MCP must provide an exact source ETag.")
     stem = name[:len(name) - len(suffix)]
+    model = model or configured_model()
+    # Explicit Gemini selection produces a model-qualified sibling so that
+    # comparisons never replace the original OpenAI transcript.
+    if model == GEMINI_MODEL and not replace_existing and not output_name:
+        stem += f" ({GEMINI_MODEL})"
     desired = output_name or stem + "." + output_format
     if output_name and (Path(desired).name != desired or Path(desired).suffix.lower() != "." + output_format):
         raise ValueError("Output name must be a filename in the requested format")
     names = (desired,) if replace_existing or output_name else (stem + ".txt", stem + ".md")
-    model = configured_model()
     previous_model = None
     # Local staging has a safe filename; the provenance keeps the actual Drive name.
     audio = private / ("audio" + suffix)
@@ -228,6 +233,11 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
                                               "No matching existing transcript was found.")
             selected, old_data = match
         else:
+            if model == GEMINI_MODEL and any(
+                (transcript_model(data.decode("utf-8-sig")) or {}).get("model_id") != model
+                for _, data in matches
+            ):
+                raise DriveTranscriptionError("destination_conflict", "Gemini output name is occupied by a different or unknown model.")
             # Avoid a paid upgrade if any verified existing result is already
             # reusable (same, unknown, higher, or manually edited model output).
             reusable = [match for match in matches
@@ -256,7 +266,8 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
     if before_inference is not None:
         before_inference(output_format)
     result = transcribe(str(audio), output_format=output_format, source_filename=name,
-                        retain_chunks=False, **hints)
+                        retain_chunks=False,
+                        **({"model": model} if model != configured_model() else {}), **hints)
     if not result.get("ok"):
         return result
     data = Path(result["transcript"]).read_bytes()

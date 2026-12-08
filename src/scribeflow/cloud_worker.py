@@ -8,7 +8,7 @@ import re
 import sys
 from pathlib import Path
 
-from .cloud_run import normalize_language, normalize_output_format, normalize_transcription_context
+from .cloud_run import normalize_language, normalize_output_format, normalize_transcription_context, normalize_transcription_model
 from .cloud_publication import PENDING_RESULTS, CloudPublicationStore, publish_with_checkpoint
 from .cloud_storage import job_workspace
 from .cloud_transfer import CloudWorkspaceTransfer, configured_native_profiles
@@ -16,6 +16,7 @@ from .drive_mcp import DriveApprovalRequired, DriveDownloadTooLarge, DriveMCPErr
 from .drive_transcription import DriveTranscriptionError, transcribe_drive
 from .linked_drive import DriveCredential
 from .pipeline import NoSpeechDetectedError
+from .engine import configured_model, model_provider
 
 
 def run_job() -> dict:
@@ -33,7 +34,8 @@ def run_job() -> dict:
 
     if not re.fullmatch(r"[A-Za-z0-9_-]{20,}", file_id):
         raise ValueError("SCRIBEFLOW_SOURCE_FILE_ID must be a Google Drive file ID")
-    if not os.environ.get("OPENAI_API_KEY"):
+    model = normalize_transcription_model(os.environ.get("SCRIBEFLOW_REQUEST_MODEL", ""), prompt)
+    if model_provider(model or configured_model()) == "OpenAI" and not os.environ.get("OPENAI_API_KEY"):
         raise ValueError("OPENAI_API_KEY is not configured")
     if not envelope or not os.environ.get("SCRIBEFLOW_REQUEST_OWNER"):
         raise ValueError("A connected Google account is required for a transcription job")
@@ -52,7 +54,8 @@ def run_job() -> dict:
                 credential, file_id, private,
                 keywords=keywords, prompt=prompt, language=language,
                 replace_existing=replace_existing, transcript_file_id=transcript_file_id,
-                output_format=output_format, **publication,
+                output_format=output_format,
+                **({"model": model} if model else {}), **publication,
             )
         finally:
             if previous_cache is None:

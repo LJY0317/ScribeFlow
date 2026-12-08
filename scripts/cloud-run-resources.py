@@ -14,12 +14,29 @@ REPOSITORY = "scribeflow"
 PROJECT = os.environ["GCP_PROJECT"]
 
 
-def release_gate():
+def release_gate(primary_update=None):
     """Do not allow an incomplete migration candidate to mutate production."""
     try:
         status = json.loads(Path(__file__).with_name("cloud-release-status.json").read_text())
     except (OSError, ValueError):
         sys.exit("Production release status is missing or invalid; no deployment allowed.")
+    if primary_update is not None:
+        previous, candidate = primary_update
+        review = status.get("compatible_primary_update", {})
+        primary = status.get("primary_verification", {})
+        immutable = r"ghcr\.io/[a-z0-9._/-]+@sha256:[a-f0-9]{64}"
+        if (primary.get("image") == previous
+                and review.get("from_image") == previous
+                and review.get("to_image") == candidate
+                and previous != candidate
+                and re.fullmatch(immutable, previous)
+                and re.fullmatch(immutable, candidate)
+                and review.get("authorized") is True
+                and isinstance(review.get("ci_run"), int)
+                and review["ci_run"] > 0):
+            print("Reviewed compatible update of the existing primary deployment only.")
+            return
+        sys.exit("Primary update blocked: exact reviewed immutable image pair required.")
     if (not isinstance(status, dict) or status.get("production_ready") is not True
             or status.get("blockers") != []):
         sys.exit("Production release blocked: verify all migration release conditions before deploying.")
@@ -413,6 +430,8 @@ def prune(apply=False):
 if __name__ == "__main__":
     if sys.argv[1:] == ["release-gate"]:
         release_gate()
+    elif len(sys.argv) == 4 and sys.argv[1] == "primary-update-gate":
+        release_gate(sys.argv[2:])
     elif sys.argv[1:] == ["target"]:
         target()
     elif sys.argv[1:] == ["rollout-plan"]:
@@ -436,4 +455,4 @@ if __name__ == "__main__":
     elif sys.argv[1:] in (["prune"], ["prune", "--apply"]):
         prune("--apply" in sys.argv)
     else:
-        sys.exit("Usage: cloud-run-resources.py release-gate|target|rollout-plan|rollout-check GATEWAY_REGION WORKER_REGION JOB IMAGE|native-profile-config|native-migration-plan|inventory|retention|require-idle-worker REGION JOB|disconnect-all [--apply --google-grant-revoked]|prune [--apply]")
+        sys.exit("Usage: cloud-run-resources.py release-gate|primary-update-gate CURRENT_IMAGE TARGET_IMAGE|target|rollout-plan|rollout-check GATEWAY_REGION WORKER_REGION JOB IMAGE|native-profile-config|native-migration-plan|inventory|retention|require-idle-worker REGION JOB|disconnect-all [--apply --google-grant-revoked]|prune [--apply]")

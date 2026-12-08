@@ -23,8 +23,11 @@ drive = [
     "google-auth[requests]>=2.40,<3",
 ]
 cloud = [
-    "scribeflow[drive]",
+    "scribeflow[drive,gemini]",
     "py-key-value-aio[firestore,wrappers-encryption]>=0.4.6,<0.5",
+]
+gemini = [
+    "google-genai>=3.8.0,<4; python_version >= '3.11'",
 ]
 
 [tool.hatch.build.targets.wheel]
