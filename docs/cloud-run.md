@@ -44,7 +44,7 @@ cd ~/ScribeFlow
 
 운영 전 필수 확인: 실제 Worker의 MCP 및 CLI 계정 일치·대용량 다운로드, 인증 갱신, Google 승인 전달 및 실제 전사문 저장·복구, 사용자 연결 해제 시 프로필·임시 기록 삭제, 비용 및 기존 서비스 회귀 검증, 운영 전환 및 롤백. 실패 시 기존 운영 버전을 유지하며 rclone/직접 Drive REST로 자동 복귀하지 않습니다.
 
-실사용 전송 검증은 별도 임시 Gateway와 scribeflow-transfer-probe Job을 사용합니다. 시험 예약·결과·프로필 잠금은 임시 scribeflow-probe 데이터베이스로 격리하며, 시험 서비스 계정에 운영 OAuth 데이터베이스 접근 권한을 주지 않습니다. 시험 Job과 운영 Job은 동일 프로필로 동시에 활성화하지 않습니다. 양쪽의 SCRIBEFLOW_PROBE_ONLY=true 및 SCRIBEFLOW_REMOTE_TRANSFER=official-cli 설정이 필요합니다. 시험 Gateway는 한 계정의 drive.readonly 권한만 받고 OAuth 기록을 메모리에 유지합니다. 시험 Job에는 OpenAI 키를 연결하지 않고 전사·저장 도구를 노출하지 않습니다. 시험 종료 후 임시 자원 및 시험 영수증을 정리합니다. 검증용 CI 브랜치의 수동 실행에서만 publish_candidate를 선택할 수 있으며 운영 배포는 실행하지 않습니다.
+실사용 전송 검증은 별도 임시 Gateway와 scribeflow-transfer-probe Job을 사용합니다. 시험 예약·결과·프로필 잠금은 임시 scribeflow-probe 데이터베이스로 격리하며, 시험 서비스 계정에 운영 OAuth 데이터베이스 접근 권한을 주지 않습니다. 시험 Job과 운영 Job은 동일 프로필로 동시에 활성화하지 않습니다. 실제 전사·저장 시험으로 전환할 때는 같은 시험 Gateway/Job을 재사용하고 양쪽에 SCRIBEFLOW_FIRESTORE_DATABASE=scribeflow-probe를 지정해 OAuth와 작업 기록도 시험 DB에 유지합니다. 상태 조회에는 Job 조회 권한 외에 프로젝트 범위 run.operations.get이 필요합니다. 시험 계정에는 해당 권한만 임시 부여하고 시험 종료 후 회수합니다. 양쪽의 SCRIBEFLOW_PROBE_ONLY=true 및 SCRIBEFLOW_REMOTE_TRANSFER=official-cli 설정이 필요합니다. 시험 Gateway는 한 계정의 drive.readonly 권한만 받고 OAuth 기록을 메모리에 유지합니다. 시험 Job에는 OpenAI 키를 연결하지 않고 전사·저장 도구를 노출하지 않습니다. 시험 종료 후 임시 자원 및 시험 영수증을 정리합니다. 검증용 CI 브랜치의 수동 실행에서만 publish_candidate를 선택할 수 있으며 운영 배포는 실행하지 않습니다.
 
 ## 3. OpenAI API 키 등록
 

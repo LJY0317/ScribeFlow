@@ -11,7 +11,7 @@ import os
 from typing import Literal
 from fastmcp import Context
 
-from .cloud_dedup import DeduplicatingCloudRunJobs, FirestoreJobClaims
+from .cloud_dedup import DeduplicatingCloudRunJobs, FirestoreJobClaims, configured_database
 from .cloud_run import _FILE_ID, CloudRunJobs, CloudRunTarget
 from .cloud_transfer import remote_transfer_enabled
 from .cloud_publication import CloudPublicationStore, approval_prompt, approval_reply, resume_publication
@@ -104,7 +104,7 @@ def _oauth_store(project: str):
             return data
 
     store = FirestoreStore(
-        project=project, database="scribeflow-oauth", default_collection="scribeflow_oauth",
+        project=project, database=configured_database(), default_collection="scribeflow_oauth",
         key_sanitization_strategy=FirestoreV1KeySanitizationStrategy(),
         collection_sanitization_strategy=FirestoreV1CollectionSanitizationStrategy(),
     )

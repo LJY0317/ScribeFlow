@@ -48,6 +48,17 @@ class CloudGatewayTests(unittest.TestCase):
             self.assertNotIn("delete_at", adapter.dump_dict(ManagedEntry(value={"active": True})))
             store.assert_called_once()
 
+    def test_full_staging_oauth_uses_same_explicit_database_as_claims(self):
+        from scribeflow.cloud_gateway import _oauth_store
+        from scribeflow.cloud_dedup import FirestoreJobClaims
+        for env, expected in (({}, "scribeflow-oauth"), ({"SCRIBEFLOW_FIRESTORE_DATABASE": "scribeflow-probe"}, "scribeflow-probe")):
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
+                with patch("key_value.aio.stores.firestore.FirestoreStore") as store:
+                    _oauth_store("sample")
+                    self.assertEqual(store.call_args.kwargs["database"], expected)
+                claims = FirestoreJobClaims("sample", None)
+                self.assertIn("/databases/" + expected + "/documents/", claims.collection_url)
+
     def test_oauth_store_isolated_by_client_and_origin_across_instances(self):
         from key_value.aio.stores.memory import MemoryStore
         from scribeflow.cloud_gateway import _isolate_oauth_store

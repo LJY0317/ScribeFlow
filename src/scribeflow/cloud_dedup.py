@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -61,6 +62,16 @@ def _recorded_operation(document: dict) -> str:
     return document.get("fields", {}).get("operation", {}).get("stringValue", "")
 
 
+def configured_database() -> str:
+    """Use the same configured database for OAuth, claims, and publications."""
+    if os.environ.get("SCRIBEFLOW_PROBE_ONLY") == "true":
+        return "scribeflow-probe"
+    database = os.environ.get("SCRIBEFLOW_FIRESTORE_DATABASE", "scribeflow-oauth")
+    if not re.fullmatch(r"[a-z][a-z0-9-]{2,62}", database):
+        raise ValueError("Invalid ScribeFlow Firestore database")
+    return database
+
+
 class FirestoreJobClaims:
     """Small Firestore REST adapter, using existing google-auth credentials."""
 
@@ -71,7 +82,7 @@ class FirestoreJobClaims:
         # Probe-only services use a separate database and database-scoped IAM.
         # They must not be granted access to the production OAuth records.
         if database is None:
-            database = "scribeflow-probe" if os.environ.get("SCRIBEFLOW_PROBE_ONLY") == "true" else "scribeflow-oauth"
+            database = configured_database()
         self.documents_url = (
             f"https://firestore.googleapis.com/v1/projects/{project}/"
             f"databases/{database}/documents"

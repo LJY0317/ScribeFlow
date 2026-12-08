@@ -350,6 +350,18 @@ class FirestoreRestClaimsTests(unittest.TestCase):
                 explicit = FirestoreJobClaims("test-project", self.session, database="explicit-db")
                 self.assertIn("/databases/explicit-db/documents/", explicit.collection_url)
 
+    def test_full_staging_and_default_claim_databases(self):
+        for env, expected in (
+            ({}, "scribeflow-oauth"),
+            ({"SCRIBEFLOW_FIRESTORE_DATABASE": "scribeflow-probe"}, "scribeflow-probe"),
+            ({"SCRIBEFLOW_PROBE_ONLY": "true", "SCRIBEFLOW_FIRESTORE_DATABASE": "scribeflow-oauth"}, "scribeflow-probe"),
+        ):
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
+                self.assertIn("/databases/" + expected + "/documents/", FirestoreJobClaims("test-project", self.session).collection_url)
+        with patch.dict(os.environ, {"SCRIBEFLOW_FIRESTORE_DATABASE": "../invalid"}, clear=True):
+            with self.assertRaises(ValueError):
+                FirestoreJobClaims("test-project", self.session)
+
     def test_atomic_create_only_writes_hash_not_raw_file_id(self):
         created = {"updateTime": "2026-11-14T00:00:00Z", **_starting_document(10)}
         self.session.request.return_value = self.response(200, created)
