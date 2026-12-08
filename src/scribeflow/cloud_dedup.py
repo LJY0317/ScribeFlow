@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -64,9 +65,13 @@ class FirestoreJobClaims:
     """Small Firestore REST adapter, using existing google-auth credentials."""
 
     def __init__(
-        self, project: str, session: Any, database: str = "scribeflow-oauth",
+        self, project: str, session: Any, database: str | None = None,
     ) -> None:
         self.session = session
+        # Probe-only services use a separate database and database-scoped IAM.
+        # They must not be granted access to the production OAuth records.
+        if database is None:
+            database = "scribeflow-probe" if os.environ.get("SCRIBEFLOW_PROBE_ONLY") == "true" else "scribeflow-oauth"
         self.documents_url = (
             f"https://firestore.googleapis.com/v1/projects/{project}/"
             f"databases/{database}/documents"

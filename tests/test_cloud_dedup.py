@@ -2,11 +2,12 @@
 
 import copy
 import hashlib
+import os
 import threading
 import unittest
 from functools import partial
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from scribeflow.cloud_dedup import (
     UNKNOWN_SUBMISSION_RETRY_SECONDS,
@@ -340,6 +341,14 @@ class FirestoreRestClaimsTests(unittest.TestCase):
         if status >= 400:
             reply.raise_for_status.side_effect = RuntimeError(str(status))
         return reply
+
+    def test_probe_claims_use_separate_database(self):
+        for probe, database in (("true", "scribeflow-probe"), ("false", "scribeflow-oauth")):
+            with self.subTest(probe=probe), patch.dict(os.environ, {"SCRIBEFLOW_PROBE_ONLY": probe}):
+                claims = FirestoreJobClaims("test-project", self.session)
+                self.assertIn("/databases/" + database + "/documents/", claims.collection_url)
+                explicit = FirestoreJobClaims("test-project", self.session, database="explicit-db")
+                self.assertIn("/databases/explicit-db/documents/", explicit.collection_url)
 
     def test_atomic_create_only_writes_hash_not_raw_file_id(self):
         created = {"updateTime": "2026-11-14T00:00:00Z", **_starting_document(10)}
