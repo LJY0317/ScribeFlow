@@ -84,6 +84,50 @@ class FirestoreEmulatorTests(scenarios.LocalOAuthTests):
             with self.assertRaises(ConnectionRevoked):
                 await asyncio.to_thread(a)
 
+    async def test_revocation_discards_only_selected_connection_draft(self):
+        import requests
+        from scribeflow.cloud_grant import GrantCheckpoint, ConnectionRevoked
+        from scribeflow.cloud_dedup import FirestoreJobClaims
+        from scribeflow.cloud_publication import CloudPublicationStore, CONNECTION_FIELD, resume_publication
+        from scribeflow.drive_transcription import PublicationDraft
+
+        first, second = (self.auth._grant_key(c * 43) for c in ("a", "b"))
+        for key in (first, second):
+            await self.store.put(key, {"encrypted": "synthetic-only"}, collection=UPSTREAM_COLLECTION, ttl=3600)
+        draft = PublicationDraft(source={"id": "audio-id", "title": "recording.m4a", "parentId": "folder-id", "etag": "v1"},
+            source_sha="a" * 64, desired="recording.txt", selected=None, old_sha=None,
+            data=b"synthetic transcript", output_format="txt", model="gpt-transcribe", previous_model=None,
+            replace_existing=False)
+        endpoint = "http://" + os.environ["FIRESTORE_EMULATOR_HOST"]
+        with requests.Session() as session, patch.dict(os.environ, {"SCRIBEFLOW_DRIVE_JOB_KEY": Fernet.generate_key().decode()}):
+            claims = FirestoreJobClaims(self.project, session)
+            claims.documents_url = claims.documents_url.replace("https://firestore.googleapis.com", endpoint)
+            claims.collection_url = claims.collection_url.replace("https://firestore.googleapis.com", endpoint)
+            def store(key):
+                guard = GrantCheckpoint(self.project, session, key)
+                guard.url = guard.url.replace("https://firestore.googleapis.com", endpoint)
+                return CloudPublicationStore(claims, connection_grant=key, authorization_check=guard)
+            a, b = store(first), store(second)
+            for execution, publication in (("execution-a", a), ("execution-b", b)):
+                await asyncio.to_thread(publication.begin, execution, "same-owner", "txt")
+                await asyncio.to_thread(publication.stage, execution, "same-owner", draft)
+            stale = await asyncio.to_thread(claims.read_pending, "execution-a")
+            await self.store.revoke_grant(first)
+            a_doc = await asyncio.to_thread(claims.read_pending, "execution-a")
+            b_doc = await asyncio.to_thread(claims.read_pending, "execution-b")
+            self.assertEqual(a_doc["fields"]["state"]["stringValue"], "revoked")
+            self.assertNotIn("draft", a_doc["fields"])
+            self.assertNotIn(CONNECTION_FIELD, a_doc["fields"])
+            self.assertEqual(a_doc["fields"]["expires_at"], stale["fields"]["expires_at"])
+            self.assertIn("draft", b_doc["fields"])
+            self.assertEqual(await asyncio.to_thread(b.load, b_doc, "execution-b", "same-owner"), draft)
+            self.assertIsNone(await asyncio.to_thread(a.transition, "execution-a", stale, "ready"))
+            with self.assertRaises(ConnectionRevoked):
+                await asyncio.to_thread(a.authorization_check)
+            outcome = await asyncio.to_thread(resume_publication, b, "execution-a", "same-owner", object())
+            self.assertEqual(outcome["status"], "publication_revoked")
+            self.assertTrue(outcome["publication_recovery_only"])
+
     async def write_as_legacy(self, key, value):
         client = firestore.AsyncClient(project=self.project, database=DATABASE, credentials=AnonymousCredentials())
         self.addAsyncCleanup(self.close_transport, client)

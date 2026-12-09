@@ -9,9 +9,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from cryptography.fernet import Fernet
-from scribeflow.cloud_publication import (CloudPublicationStore, DRAFT_TTL_SECONDS,
+from scribeflow.cloud_publication import (CloudPublicationStore, DRAFT_TTL_SECONDS, CONNECTION_FIELD,
     pending_state, publish_with_checkpoint, resume_publication)
 from scribeflow.drive_mcp import DriveApprovalRequired
+from scribeflow.cloud_grant import ConnectionRevoked
 from scribeflow.drive_transcription import PublicationDraft
 from scribeflow.provenance import stamp_transcript
 
@@ -63,7 +64,9 @@ class PublicationCheckpointTests(unittest.TestCase):
     def setUp(self):
         self.now = int(time.time())
         self.claims = MemoryClaims()
-        self.store = CloudPublicationStore(self.claims, clock=lambda: self.now)
+        self.grant = "sf-oauth-v2-" + "a" * 64 + "__" + "b" * 43
+        self.guard = Mock()
+        self.store = CloudPublicationStore(self.claims, connection_grant=self.grant, authorization_check=self.guard, clock=lambda: self.now)
         self.execution, self.owner = "execution-a", "owner-a"
         self.source_sha = "a" * 64
         self.data = stamp_transcript("Private completed speech", self.source_sha).encode()
@@ -143,6 +146,42 @@ class PublicationCheckpointTests(unittest.TestCase):
             self.assertEqual(result["error_code"], "publication_checkpoint_failed")
             publish.assert_not_called()
 
+    def test_other_connection_cannot_recover_draft_even_with_same_google_subject(self):
+        document = self.store.stage(self.execution, self.owner, self.draft)
+        self.store.transition(self.execution, document, "ready")
+        other = CloudPublicationStore(self.claims,
+            connection_grant="sf-oauth-v2-" + "a" * 64 + "__" + "c" * 43,
+            authorization_check=Mock(), clock=lambda: self.now)
+        with patch("scribeflow.cloud_publication.publish_prepared") as publish:
+            with self.assertRaises(PermissionError):
+                resume_publication(other, self.execution, self.owner, object())
+            # Old unbound drafts are not assigned to another connection.
+            self.claims.docs[self.claims._pending_key(self.execution)]["fields"].pop(CONNECTION_FIELD)
+            with self.assertRaises(PermissionError):
+                resume_publication(self.store, self.execution, self.owner, object())
+            publish.assert_not_called()
+
+    def test_revocation_after_stage_removes_ciphertext_and_keeps_no_retry_marker(self):
+        self.guard.side_effect = [None, ConnectionRevoked("synthetic revoke")]
+        with patch("scribeflow.cloud_publication.publish_prepared") as publish:
+            result = publish_with_checkpoint(self.store, self.execution, self.owner, object(), self.draft)
+            self.assertEqual(result["status"], "publication_revoked")
+            self.assertTrue(result["publication_recovery_only"])
+            fields = self.claims.read_pending(self.execution)["fields"]
+            self.assertEqual(fields["state"]["stringValue"], "revoked")
+            self.assertNotIn("draft", fields)
+            self.assertNotIn(CONNECTION_FIELD, fields)
+            self.assertEqual(resume_publication(self.store, self.execution, self.owner, object())["status"], "publication_revoked")
+            publish.assert_not_called()
+
+    def test_revocation_during_publication_removes_draft_and_blocks_resume(self):
+        with patch("scribeflow.cloud_publication.publish_prepared", side_effect=ConnectionRevoked("synthetic revoke")) as publish:
+            result = publish_with_checkpoint(self.store, self.execution, self.owner, object(), self.draft)
+            self.assertEqual(result["status"], "publication_revoked")
+            self.assertNotIn("draft", self.claims.read_pending(self.execution)["fields"])
+            self.assertEqual(resume_publication(self.store, self.execution, self.owner, object())["status"], "publication_revoked")
+            publish.assert_called_once()
+
     def test_real_google_form_encrypted_bound_to_owner_and_document_version(self):
         from mcp.types import ElicitResult, InputRequiredResult
         from scribeflow.cloud_publication import approval_prompt, approval_reply
@@ -158,23 +197,25 @@ class PublicationCheckpointTests(unittest.TestCase):
         with patch("scribeflow.cloud_publication.publish_prepared", side_effect=challenge):
             with self.assertRaises(DriveApprovalChallenge) as caught:
                 resume_publication(self.store, self.execution, self.owner, object())
-        prompt = approval_prompt(caught.exception, self.execution, self.owner)
+        prompt = approval_prompt(caught.exception, self.execution, self.owner, self.store.binding)
         self.assertEqual(prompt.input_requests, upstream.input_requests)
         self.assertNotIn("google-original-state", prompt.request_state)
         self.assertNotIn("private text", prompt.request_state)
         self.assertEqual(challenge.document_version, self.claims.read_pending(self.execution)["updateTime"])
         responses = {"approval_choice": ElicitResult(action="accept", content={"approval_choice": "ALLOW_ONCE"})}
-        version, reply = approval_reply(prompt.request_state, responses, self.execution, self.owner)
+        version, reply = approval_reply(prompt.request_state, responses, self.execution, self.owner, self.store.binding)
         self.assertEqual(reply.request_state, "google-original-state")
         self.assertEqual(reply.argument_digest, challenge.argument_digest)
         for other_execution, other_owner in (("other", self.owner), (self.execution, "other")):
             with self.assertRaises(PermissionError):
-                approval_reply(prompt.request_state, responses, other_execution, other_owner)
+                approval_reply(prompt.request_state, responses, other_execution, other_owner, self.store.binding)
         with self.assertRaises(PermissionError):
-            approval_reply(prompt.request_state + "x", responses, self.execution, self.owner)
+            approval_reply(prompt.request_state, responses, self.execution, self.owner, "different-connection")
         with self.assertRaises(PermissionError):
-            approval_reply(prompt.request_state, {"approval_choice": ElicitResult(action="accept", content={"approval_choice": "INVENTED"})}, self.execution, self.owner)
-        self.assertIsNone(approval_reply(prompt.request_state, {"approval_choice": ElicitResult(action="decline")}, self.execution, self.owner)[1])
+            approval_reply(prompt.request_state + "x", responses, self.execution, self.owner, self.store.binding)
+        with self.assertRaises(PermissionError):
+            approval_reply(prompt.request_state, {"approval_choice": ElicitResult(action="accept", content={"approval_choice": "INVENTED"})}, self.execution, self.owner, self.store.binding)
+        self.assertIsNone(approval_reply(prompt.request_state, {"approval_choice": ElicitResult(action="decline")}, self.execution, self.owner, self.store.binding)[1])
         with patch("scribeflow.cloud_publication.publish_prepared", return_value=self.result) as publish:
             with self.assertRaises(PermissionError):
                 resume_publication(self.store, self.execution, self.owner, object(), approval_version="stale")
@@ -202,7 +243,7 @@ class PublicationCheckpointTests(unittest.TestCase):
         doc = self.store.stage(self.execution, self.owner, self.draft)
         self.store.transition(self.execution, doc, "ready")
         grant = AccessToken(token="synthetic-token", client_id="test", scopes=[DRIVE_SCOPE],
-                            expires_at=self.now + 3600, claims={"sub": self.owner, "email": "owner@example.com", "email_verified": True})
+                            expires_at=self.now + 3600, claims={"sub": self.owner, "email": "owner@example.com", "email_verified": True, "scribeflow_connection_grant": self.grant})
         settings = {"SCRIBEFLOW_MCP_URL": "https://synthetic.example.com", "SCRIBEFLOW_GOOGLE_EMAIL": "owner@example.com",
                     "SCRIBEFLOW_GOOGLE_CLIENT_ID": "test.apps.googleusercontent.com", "SCRIBEFLOW_GOOGLE_CLIENT_SECRET": "synthetic",
                     "SCRIBEFLOW_OAUTH_SEED": "s" * 64, "GOOGLE_CLOUD_PROJECT": "sample"}
@@ -237,6 +278,7 @@ class PublicationCheckpointTests(unittest.TestCase):
         with patch.dict(os.environ, settings), patch("scribeflow.cloud_gateway.CloudRunJobs") as jobs, \
              patch("scribeflow.cloud_gateway._oauth_store", side_effect=lambda *args: MemoryStore()), \
              patch("scribeflow.cloud_gateway.FirestoreJobClaims", return_value=self.claims), \
+             patch("scribeflow.cloud_gateway.GrantCheckpoint", return_value=self.guard), \
              patch("fastmcp.server.dependencies.get_access_token", return_value=grant), \
              patch("scribeflow.cloud_publication.publish_prepared", side_effect=publish):
             jobs.return_value.status.return_value = {"status": "completed", "execution": self.execution}

@@ -10,6 +10,7 @@ separate lifecycle problems; this module does not claim to handle them.
 from __future__ import annotations
 
 import hashlib
+import logging
 from datetime import datetime, timedelta, timezone
 
 from fastmcp.server.auth.oauth_proxy.revocation import RevocationProvider
@@ -29,7 +30,9 @@ from mcp.shared.inbound import MCP_PROTOCOL_VERSION_HEADER
 from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route, request_response
-from .cloud_grant import CONNECTION_CLAIM, UPSTREAM_COLLECTION, REVOKED_FIELD as _REVOKED, denial_key
+from .cloud_grant import CONNECTION_CLAIM, UPSTREAM_COLLECTION, REVOKED_FIELD as _REVOKED, denial_key, valid_grant_key
+
+logger = logging.getLogger(__name__)
 
 
 # Longer than every in-flight Gateway request. Uses the existing native TTL
@@ -108,7 +111,48 @@ class RevocableFirestoreStore(FirestoreStore):
                 transaction.set(ref, {_REVOKED: True, "delete_at": now + _TOMBSTONE_TTL})
             return True
 
-        return await revoke(self._client.transaction())
+        revoked = await revoke(self._client.transaction())
+        if revoked and valid_grant_key(key):
+            # Authorization is already denied. A failed cleanup must not undo
+            # revocation; bounded ciphertext expiry remains the fallback.
+            try:
+                await self._discard_connection_drafts(key)
+            except Exception as exc:
+                logger.warning("Revoked publication cleanup incomplete (%s)", type(exc).__name__)
+        return revoked
+
+    async def _discard_connection_drafts(self, key):
+        from google.api_core.exceptions import Aborted, FailedPrecondition, NotFound
+        from .cloud_dedup import COLLECTION
+        from .cloud_publication import CONNECTION_FIELD
+
+        binding = denial_key(key)
+        # No transcript body or ciphertext is read. Query only the selected
+        # connection's bounded temporary documents after the denial commits.
+        query = self._client.collection(COLLECTION).where(
+            filter=firestore.FieldFilter(CONNECTION_FIELD, "==", binding)
+        ).select([CONNECTION_FIELD, "state"]).limit(100)
+        count = 0
+        async for snapshot in query.stream(timeout=15):
+            count += 1
+            ref = snapshot.reference
+            for _ in range(3):
+                fields = snapshot.to_dict() or {}
+                if fields.get(CONNECTION_FIELD) != binding or fields.get("state") == "done":
+                    break
+                try:
+                    await ref.update({"state": "revoked", "draft": firestore.DELETE_FIELD,
+                                      CONNECTION_FIELD: firestore.DELETE_FIELD},
+                                     option=self._client.write_option(last_update_time=snapshot.update_time), timeout=10)
+                    break
+                except NotFound:
+                    break
+                except (Aborted, FailedPrecondition):
+                    snapshot = await ref.get(field_paths=[CONNECTION_FIELD, "state"], timeout=10)
+            else:
+                logger.warning("Revoked publication cleanup raced; relying on draft expiry")
+        if count == 100:
+            logger.warning("Revoked publication cleanup reached its bounded scan limit")
 
     async def _get_managed_entry(self, *, key, collection=None):
         if collection != UPSTREAM_COLLECTION:

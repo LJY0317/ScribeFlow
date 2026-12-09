@@ -216,6 +216,18 @@ class DeduplicationTests(unittest.TestCase):
             "state": {"stringValue": "done"}, "expires_unix": {"integerValue": "4102444800"}, "result": {"stringValue": '{"status":"created","transcript_file_id":"output-id"}'}}}
         self.assertEqual(self.jobs.status(OPERATION, owner="google-a")["result"], "created")
 
+    def test_revoked_publication_keeps_no_duplicate_cost_guard(self):
+        self.start(FILE_ID)
+        self.backend.status.return_value = {"status": "completed", "operation": OPERATION, "execution": "execution-a"}
+        self.claims.pending["execution-a"] = {"fields": {"owner": {"stringValue": "google-a"},
+            "state": {"stringValue": "revoked"}, "expires_unix": {"integerValue": "4102444800"}}}
+        for mode in ({}, {"retry": True}, {"reuse_only": True}):
+            result = self.start(FILE_ID, **mode)
+            self.assertEqual(result["status"], "publication_revoked")
+            self.assertTrue(result["publication_recovery_only"])
+        self.assertEqual(self.jobs.status(OPERATION, owner="google-a")["result"], "publication_revoked")
+        self.backend.start.assert_called_once()
+
     def test_marker_without_receipt_blocks_paid_retry_and_hides_other_owner(self):
         self.start(FILE_ID)
         self.backend.status.return_value = {"status": "failed", "operation": OPERATION, "execution": "execution-a"}

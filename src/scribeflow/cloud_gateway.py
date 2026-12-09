@@ -16,6 +16,7 @@ from .cloud_dedup import DeduplicatingCloudRunJobs, FirestoreJobClaims, DATABASE
 from .cloud_run import _FILE_ID, CloudRunJobs, CloudRunTarget, normalize_transcription_model, normalize_transcription_detail, TranscriptionDetail
 from .cloud_transfer import configured_native_profiles
 from .cloud_publication import CloudPublicationStore, approval_prompt, approval_reply, resume_publication
+from .cloud_grant import GrantCheckpoint
 from .drive_mcp import DriveApprovalChallenge, DriveMCP, PROTOCOL_VERSION
 from .drive_history import list_transcriptions as list_drive_transcriptions
 from mcp.types import InputRequiredResult
@@ -421,24 +422,27 @@ def create_server():
         execution = state.get("execution")
         if state.get("status") not in ("completed", "failed") or not execution:
             raise ValueError("Only a finished transcription can be recovered")
-        store = CloudPublicationStore(backend.claims)
+        guard = GrantCheckpoint(os.environ["GOOGLE_CLOUD_PROJECT"], jobs.session, credential.connection_grant)
+        await asyncio.to_thread(guard)
+        store = CloudPublicationStore(backend.claims, connection_grant=credential.connection_grant, authorization_check=guard)
         modern = getattr(ctx.request_context, "protocol_version", None) == PROTOCOL_VERSION
         if not modern:
-            drive = DriveMCP(credential, elicitation_handler=_host_approval_handler(ctx, asyncio.get_running_loop()))
+            drive = DriveMCP(credential, elicitation_handler=_host_approval_handler(ctx, asyncio.get_running_loop()), authorization_check=guard)
             return await asyncio.to_thread(resume_publication, store, execution, owner, drive)
         version, reply = None, None
         if ctx.request_state is not None or ctx.input_responses is not None:
-            version, reply = approval_reply(ctx.request_state, ctx.input_responses, execution, owner)
+            version, reply = approval_reply(ctx.request_state, ctx.input_responses, execution, owner, store.binding)
             if reply is None:
                 return {"ok": False, "status": "publication_approval_declined", "publication_recovery_only": True}
         # A handler advertises form support to the SDK; the low-level call
         # returns the real form rather than invoking the handler itself.
         drive = DriveMCP(credential, elicitation_handler=_host_approval_handler(ctx, asyncio.get_running_loop()),
-                         defer_approval=True, approval_reply=reply)
+                         defer_approval=True, approval_reply=reply, authorization_check=guard)
         try:
             return await asyncio.to_thread(resume_publication, store, execution, owner, drive, approval_version=version)
         except DriveApprovalChallenge as challenge:
-            return approval_prompt(challenge, execution, owner)
+            await asyncio.to_thread(guard)
+            return approval_prompt(challenge, execution, owner, store.binding)
 
     return server
 

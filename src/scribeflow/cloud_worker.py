@@ -68,8 +68,17 @@ def run_job() -> dict:
         previous_cache = os.environ.get("SCRIBEFLOW_CACHE_DIR")
         os.environ["SCRIBEFLOW_CACHE_DIR"] = str(private / "cache")
         try:
-            publication = {"publish_callback": _checkpoint_publication,
-                           "before_inference": _mark_inference} if _execution_resource() else {}
+            execution = _execution_resource()
+            publication = {}
+            if execution:
+                from .cloud_dedup import FirestoreJobClaims
+                owner = credential.owner
+                store = CloudPublicationStore(
+                    FirestoreJobClaims(os.environ["GOOGLE_CLOUD_PROJECT"], authorization_check.session),
+                    connection_grant=credential.connection_grant, authorization_check=authorization_check,
+                )
+                publication = {"publish_callback": lambda drive, draft: publish_with_checkpoint(store, execution, owner, drive, draft),
+                               "before_inference": lambda output_format: store.begin(execution, owner, output_format)}
             publication["authorization_check"] = authorization_check
             if profile is not None:
                 publication["binary_transfer"] = CloudWorkspaceTransfer(credential, file_id, private, profile)
@@ -111,29 +120,6 @@ def _execution_resource() -> str | None:
     if not all((project, region, job, execution)):
         return None  # Local/manual invocation has no Cloud Run execution resource.
     return f"projects/{project}/locations/{region}/jobs/{job}/executions/{execution}"
-
-
-def _with_publication_store(action):
-    from google.auth import default
-    from google.auth.transport.requests import AuthorizedSession
-    from .cloud_dedup import FirestoreJobClaims
-
-    credentials, _ = default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
-    with AuthorizedSession(credentials) as session:
-        store = CloudPublicationStore(FirestoreJobClaims(os.environ["GOOGLE_CLOUD_PROJECT"], session))
-        return action(store, _execution_resource(), os.environ["SCRIBEFLOW_REQUEST_OWNER"])
-
-
-def _mark_inference(output_format: str) -> None:
-    _with_publication_store(lambda store, execution, owner: store.begin(execution, owner, output_format))
-
-
-def _checkpoint_publication(drive, draft) -> dict:
-    try:
-        return _with_publication_store(lambda store, execution, owner: publish_with_checkpoint(store, execution, owner, drive, draft))
-    except Exception:
-        return {"ok": False, "status": "publication_uncertain", "output_format": draft.output_format,
-                "error_code": "publication_checkpoint_failed", "publication_recovery_only": True}
 
 
 def _publish_result(summary: dict) -> None:

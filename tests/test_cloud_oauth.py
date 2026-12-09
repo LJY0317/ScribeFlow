@@ -151,6 +151,20 @@ class LocalOAuthTests(unittest.IsolatedAsyncioTestCase):
             await self.other_store.put_many([key], [{"encrypted": "stale batch"}], collection=UPSTREAM_COLLECTION, ttl=60)
         self.assertEqual(await self.store.get("unrelated", collection=UPSTREAM_COLLECTION), {"encrypted": "another grant"})
 
+    async def test_cleanup_failure_never_undoes_confirmed_revocation(self):
+        key = "sf-oauth-v2-" + "a" * 64 + "__" + "b" * 43
+        await self.store.put(key, {"encrypted": "synthetic"}, collection=UPSTREAM_COLLECTION, ttl=60)
+        old_version = await self.store.grant_version(key)
+        await self.other_store.put(key, {"encrypted": "newer"}, collection=UPSTREAM_COLLECTION, ttl=60)
+        with patch.object(self.store, "_discard_connection_drafts", new=AsyncMock(side_effect=RuntimeError("synthetic failure"))) as cleanup:
+            self.assertFalse(await self.store.revoke_grant(key, expected_version=old_version))
+            cleanup.assert_not_awaited()
+            with self.assertLogs("scribeflow.cloud_oauth", level="WARNING"):
+                self.assertTrue(await self.store.revoke_grant(key))
+            cleanup.assert_awaited_once_with(key)
+        self.assertIsNone(await self.other_store.grant_version(key))
+        self.assertIsNone(await self.other_store.get(key, collection=UPSTREAM_COLLECTION))
+
     async def test_legacy_write_after_revocation_is_denied_and_erased_again(self):
         key = self.auth._grant_key("old-writer")
         await self.store.put(key, {"encrypted": "old"}, collection=UPSTREAM_COLLECTION, ttl=60)

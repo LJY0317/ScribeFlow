@@ -14,26 +14,28 @@ import os
 import time
 from datetime import datetime, timezone
 
+from .cloud_grant import ConnectionRevoked, denial_key, valid_grant_key
 from .drive_mcp import ApprovalReply, DriveApprovalChallenge, DriveApprovalRequired
 from .drive_transcription import DriveTranscriptionError, PublicationDraft, publish_prepared
 
 DRAFT_TTL_SECONDS = 24 * 60 * 60
 MAX_DRAFT_BYTES = 500_000  # encrypted/base64 JSON fits one Firestore document
 PENDING_RESULTS = {"publication_pending", "publication_uncertain", "publication_in_progress",
-                   "publication_expired", "publication_inference_unconfirmed"}
+                   "publication_expired", "publication_inference_unconfirmed", "publication_revoked"}
+CONNECTION_FIELD = "publication_connection"
 
 
 def _cipher():
     from cryptography.fernet import Fernet
     key = os.environ["SCRIBEFLOW_DRIVE_JOB_KEY"].encode("ascii")
-    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(b"scribeflow-publication-v1:" + key).digest()))
+    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(b"scribeflow-publication-v2:" + key).digest()))
 
 
 def _timestamp(seconds):
     return datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def approval_prompt(challenge: DriveApprovalChallenge, execution: str, owner: str):
+def approval_prompt(challenge: DriveApprovalChallenge, execution: str, owner: str, binding: str):
     """Return Google's actual form with a bounded, encrypted continuation."""
     from mcp.types import InputRequiredResult
 
@@ -51,8 +53,8 @@ def approval_prompt(challenge: DriveApprovalChallenge, execution: str, owner: st
             or set(properties) != {"approval_choice"} or not values or len(values) != len(labels)
             or not all(isinstance(v, str) and isinstance(label, str) for v, label in zip(values, labels))):
         raise ValueError("Unsupported Google approval schema")
-    payload = {"v": 1, "purpose": "google-publication-approval", "execution": execution,
-               "owner": owner, "version": challenge.document_version, "tool": challenge.tool,
+    payload = {"v": 2, "purpose": "google-publication-approval", "execution": execution,
+               "owner": owner, "connection": binding, "version": challenge.document_version, "tool": challenge.tool,
                "digest": challenge.argument_digest, "state": result.request_state, "values": values}
     raw = json.dumps(payload, separators=(",", ":")).encode()
     if len(raw) > 32_000:
@@ -64,7 +66,7 @@ def approval_prompt(challenge: DriveApprovalChallenge, execution: str, owner: st
                                request_state=_cipher().encrypt(raw).decode("ascii"))
 
 
-def approval_reply(state: str, responses, execution: str, owner: str) -> tuple[str, ApprovalReply | None]:
+def approval_reply(state: str, responses, execution: str, owner: str, binding: str) -> tuple[str, ApprovalReply | None]:
     from mcp.types import ElicitResult
 
     try:
@@ -76,8 +78,9 @@ def approval_reply(state: str, responses, execution: str, owner: str) -> tuple[s
         if base64.urlsafe_b64encode(decoded).decode("ascii") != state:
             raise ValueError
         payload = json.loads(_cipher().decrypt(state.encode("ascii"), ttl=DRAFT_TTL_SECONDS))
-        if (payload.get("v") != 1 or payload.get("purpose") != "google-publication-approval"
+        if (payload.get("v") != 2 or payload.get("purpose") != "google-publication-approval"
                 or payload.get("execution") != execution or payload.get("owner") != owner
+                or payload.get("connection") != binding
                 or set(responses or {}) != {"approval_choice"}):
             raise ValueError
         response = responses["approval_choice"]
@@ -105,13 +108,13 @@ def pending_state(document: dict | None, *, now=None) -> str | None:
             return "expired"
     except (KeyError, TypeError, ValueError):
         return "expired"
-    return state if state in ("ready", "attempting", "uncertain", "inference_started", "done") else "uncertain"
+    return state if state in ("ready", "attempting", "uncertain", "inference_started", "done", "revoked") else "uncertain"
 
 
 def pending_result(state: str, output_format: str | None = None, *, error_code: str | None = None) -> dict:
     status = {"ready": "publication_pending", "attempting": "publication_in_progress",
               "uncertain": "publication_uncertain", "expired": "publication_expired",
-              "inference_started": "publication_inference_unconfirmed"}[state]
+              "inference_started": "publication_inference_unconfirmed", "revoked": "publication_revoked"}[state]
     result = {"ok": False, "status": status, "publication_recovery_only": True}
     if output_format:
         result["output_format"] = output_format
@@ -121,34 +124,51 @@ def pending_result(state: str, output_format: str | None = None, *, error_code: 
 
 
 class CloudPublicationStore:
-    def __init__(self, claims, clock=time.time):
+    def __init__(self, claims, *, connection_grant, authorization_check, clock=time.time):
+        if not valid_grant_key(connection_grant) or not callable(authorization_check):
+            raise PermissionError("A verified original connection is required for publication")
         self.claims = claims
+        self.binding = denial_key(connection_grant)
+        self.authorization_check = authorization_check
         self.clock = clock
+
+    def require_connection(self, document, owner):
+        fields = document.get("fields", {})
+        if (fields.get("owner", {}).get("stringValue") != owner
+                or fields.get(CONNECTION_FIELD, {}).get("stringValue") != self.binding):
+            raise PermissionError("Publication belongs to a different or expired connection")
+        self.authorization_check()
 
     def begin(self, execution: str, owner: str, output_format: str) -> None:
         """Create a durable no-duplicate-cost marker before paid inference."""
         if not execution or not owner:
             raise ValueError("Authenticated execution is required")
+        self.authorization_check()
         expires = int(self.clock()) + DRAFT_TTL_SECONDS
         fields = {"owner": {"stringValue": owner}, "state": {"stringValue": "inference_started"},
+                  CONNECTION_FIELD: {"stringValue": self.binding},
                   "expires_at": {"timestampValue": _timestamp(expires)},
                   "expires_unix": {"integerValue": str(expires)},
                   "output_format": {"stringValue": output_format}}
         response = self.claims.session.request("POST", self.claims.collection_url,
             params={"documentId": self.claims._pending_key(execution)}, json={"fields": fields}, timeout=20)
         response.raise_for_status()
+        self.authorization_check()
 
     def stage(self, execution: str, owner: str, draft: PublicationDraft) -> dict:
         document = self.claims.read_pending(execution)
         if (not document or document["fields"].get("owner", {}).get("stringValue") != owner
                 or pending_state(document, now=self.clock()) != "inference_started"):
             raise PermissionError("No matching inference marker for this draft")
-        raw = json.dumps({"v": 1, "execution": execution, "owner": owner,
+        self.require_connection(document, owner)
+        raw = json.dumps({"v": 2, "execution": execution, "owner": owner,
+                          "connection": self.binding,
                           "draft": draft.payload()}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if len(raw) > MAX_DRAFT_BYTES:
             raise ValueError("Completed draft exceeds the bounded checkpoint size")
         expires = int(self.clock()) + DRAFT_TTL_SECONDS
         fields = {"owner": {"stringValue": owner}, "state": {"stringValue": "attempting"},
+                  CONNECTION_FIELD: {"stringValue": self.binding},
                   "expires_at": {"timestampValue": _timestamp(expires)},
                   "expires_unix": {"integerValue": str(expires)},
                   "output_format": {"stringValue": draft.output_format},
@@ -156,24 +176,34 @@ class CloudPublicationStore:
         response = self.claims.session.request("PATCH", self.claims._document_url(self.claims._pending_key(execution)),
             params={"currentDocument.updateTime": document["updateTime"]}, json={"fields": fields}, timeout=20)
         response.raise_for_status()  # Never overwrite a prior attempt.
-        return response.json()
+        staged = response.json()
+        try:
+            self.authorization_check()
+        except ConnectionRevoked:
+            self.transition(execution, staged, "revoked")
+            raise
+        return staged
 
     def load(self, document: dict, execution: str, owner: str) -> PublicationDraft:
         fields = document["fields"]
         if fields.get("owner", {}).get("stringValue") != owner:
             raise PermissionError("This publication does not belong to the connected account")
-        if pending_state(document, now=self.clock()) in (None, "expired", "done", "inference_started"):
+        if pending_state(document, now=self.clock()) in (None, "expired", "done", "inference_started", "revoked"):
             raise ValueError("The publication draft is no longer available")
+        self.require_connection(document, owner)
         payload = json.loads(_cipher().decrypt(fields["draft"]["stringValue"].encode("ascii"), ttl=DRAFT_TTL_SECONDS))
-        if payload.get("v") != 1 or payload.get("owner") != owner or payload.get("execution") != execution:
+        if (payload.get("v") != 2 or payload.get("owner") != owner or payload.get("execution") != execution
+                or payload.get("connection") != self.binding):
             raise PermissionError("Publication checkpoint binding mismatch")
         return PublicationDraft.from_payload(payload["draft"])
 
     def transition(self, execution: str, document: dict, state: str, result: dict | None = None) -> dict | None:
         fields = dict(document["fields"])
         fields["state"] = {"stringValue": state}
-        if state == "done":
+        if state in ("done", "revoked"):
             fields.pop("draft", None)
+            fields.pop(CONNECTION_FIELD, None)
+        if state == "done":
             # Keep only the same small public receipt fields as existing jobs.
             safe = {k: result[k] for k in ("ok", "status", "output_format", "model", "previous_model",
                                           "transcript_file_id", "url") if k in result}
@@ -192,7 +222,11 @@ class CloudPublicationStore:
 def _attempt(store: CloudPublicationStore, execution: str, document: dict, drive, draft: PublicationDraft,
              *, reconcile: bool = False, verify_only: bool = False) -> dict:
     try:
+        store.authorization_check()
         result = publish_prepared(drive, draft, reconcile=reconcile, verify_only=verify_only)
+    except ConnectionRevoked:
+        store.transition(execution, document, "revoked")
+        return pending_result("revoked", draft.output_format)
     except DriveApprovalChallenge as challenge:
         # Upstream explicitly paused before execution. Only after the CAS has
         # succeeded is it safe to send the form to a host across requests.
@@ -224,12 +258,17 @@ def publish_with_checkpoint(store: CloudPublicationStore, execution: str, owner:
                             draft: PublicationDraft) -> dict:
     try:
         document = store.stage(execution, owner, draft)
+    except ConnectionRevoked:
+        return pending_result("revoked", draft.output_format)
     except Exception:
         # Inference may already have cost money. Do not publish or invite retry
         # if the durable draft couldn't be recorded.
         return {"ok": False, "status": "publication_uncertain", "output_format": draft.output_format,
                 "error_code": "publication_checkpoint_failed", "publication_recovery_only": True}
-    return _attempt(store, execution, document, drive, draft)
+    try:
+        return _attempt(store, execution, document, drive, draft)
+    except Exception:
+        return pending_result("uncertain", draft.output_format, error_code="publication_checkpoint_failed")
 
 
 def resume_publication(store: CloudPublicationStore, execution: str, owner: str, drive, *,
@@ -243,7 +282,7 @@ def resume_publication(store: CloudPublicationStore, execution: str, owner: str,
         return json.loads(fields["result"]["stringValue"])
     if approval_version is not None and document.get("updateTime") != approval_version:
         raise PermissionError("The approval no longer matches this publication version")
-    if state in ("expired", "inference_started"):
+    if state in ("expired", "inference_started", "revoked"):
         return pending_result(state, fields.get("output_format", {}).get("stringValue"))
     draft = store.load(document, execution, owner)
     if state in ("uncertain", "attempting"):
