@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from .cache import cache_stats, clean_cache
 from .credentials import get_api_key, remove_saved_key, save_interactive
 from .engine import inspect_audio
-from .cloud_run import DETAIL_CHOICES
+from .models import DETAIL_CHOICES, MODELS
 from .pipeline import cache_root, paths_for, scan_drive, transcribe
 from .quality import compare_transcripts
 
@@ -91,7 +91,7 @@ def main(argv: list[str] | None = None) -> int:
     command.add_argument("--transcript-file-id", help="재전사로 교체할 기존 Drive 전사문 ID (이동된 파일 포함)")
     command.add_argument(
         "--chunk-seconds", type=int, default=None,
-        help="구간 길이(초). 미지정 시 음질을 유지하며 25MB 한도 내 최대한 길게",
+        help="구간 길이(초). 미지정 시 모델별 요청 제한에 맞춰 자동 분할",
     )
     command.add_argument("--overlap-seconds", type=int, default=3)
     command.add_argument(
@@ -102,11 +102,11 @@ def main(argv: list[str] | None = None) -> int:
         "--keyword", action="append", default=[],
         help="고유명사 힌트 (여러 번 지정 가능)",
     )
-    command.add_argument("--prompt", default="", help="녹음에 관한 간단한 맥락(GPT 전용; Gemini는 --keyword)")
-    command.add_argument("--model", choices=("gpt-transcribe", "gemini-3.5-transcribe"),
+    command.add_argument("--prompt", default="", help="지원 모델의 간단한 녹음 맥락")
+    command.add_argument("--model", choices=tuple(MODELS),
                          default=None, help="생략하면 설정된 기본 모델")
     command.add_argument("--detail", choices=DETAIL_CHOICES, default="plain",
-                         help="화자/단어별 타이밍은 필요한 경우 Gemini에서 선택")
+                         help="지원 모델에서 필요한 화자/단어별 시간 정보 선택")
     command.add_argument(
         "--json", action="store_true",
         help="에이전트용: 전사 완료 후 결과 경로를 JSON으로 출력",

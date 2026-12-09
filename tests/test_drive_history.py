@@ -39,6 +39,18 @@ class DriveHistoryTests(unittest.TestCase):
         self.assertIn("fullText contains 'ScribeFlow'", self.drive.search_page.call_args.args[0])
         self.assertEqual(self.drive.search_page.call_args.kwargs["page_size"], 20)
 
+    def test_upgrade_candidate_uses_footer_and_body_without_reading_audio(self):
+        old = stamp_transcript("speech", self.sha, TranscriptMetadata(
+            "original.m4a", 123, 2, "OpenAI", "whisper-1", datetime.now(timezone.utc)))
+        self.drive.read_blob.return_value = old.encode()
+        result = list_transcriptions(self.drive)
+        self.assertFalse(result["source_audio_verified"])
+        self.assertEqual(result["transcriptions"][0]["upgrade_candidate_model"], "gpt-transcribe")
+        self.assertEqual(result["transcriptions"][0]["output_format"], "md")
+        self.drive.read_blob.return_value = old.replace("speech", "edited", 1).encode()
+        self.assertIsNone(list_transcriptions(self.drive)["transcriptions"][0]["upgrade_candidate_model"])
+        self.drive.download_to.assert_not_called()
+
     def test_google_sharing_time_is_not_confused_with_outbound_sharing(self):
         timestamp = "2026-12-08T01:00:00Z"
         self.drive.search_page.return_value = {"files": [dict(self.record, sharedWithMeTime=timestamp),
@@ -69,6 +81,22 @@ class DriveHistoryTests(unittest.TestCase):
         self.assertEqual(result["transcriptions"], [])
         self.assertEqual(result["unreadable_candidates"], 1)
         self.assertTrue(result["incomplete_search"])
+        self.assertEqual(result["page_verification"], "incomplete")
+        self.assertEqual(result["read_failure_reasons"], {"drive_error": 1})
+        self.assertEqual(self.drive.read_blob.call_count, 2)
+
+    def test_failed_reads_are_not_a_verified_empty_page_or_raw_error_disclosure(self):
+        self.drive.search_page.return_value = {"files": [self.record, dict(self.record, id="second")]}
+        self.drive.read_blob.side_effect = [DriveMCPError("private upstream payload", reason="provider_tool_error"),
+                                            DriveMCPError("private data", reason="untrusted arbitrary message")]
+        result = list_transcriptions(self.drive)
+        self.assertEqual(result["transcriptions"], [])
+        self.assertEqual(result["unreadable_candidates"], 2)
+        self.assertEqual(result["page_verification"], "incomplete")
+        self.assertFalse(result["absence_proven"])
+        self.assertEqual(result["read_failure_reasons"], {"provider_tool_error": 1, "drive_error": 1})
+        self.assertNotIn("private", str(result))
+        self.assertNotIn("untrusted arbitrary message", str(result))
         self.assertEqual(self.drive.read_blob.call_count, 2)
 
     def test_read_approval_is_not_silently_bypassed(self):

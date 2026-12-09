@@ -13,7 +13,8 @@ from urllib.parse import urlsplit
 from .cache import download_workspace
 from .drive_mcp import DriveMCP, DriveMCPError, quote_query
 from .drive_transfer import LocalWorkspaceTransfer
-from .engine import SUPPORTED_AUDIO_SUFFIXES, configured_model
+from .engine import SUPPORTED_AUDIO_SUFFIXES
+from .models import configured_model
 from .provenance import can_upgrade_transcript, source_fingerprint, transcript_model
 
 

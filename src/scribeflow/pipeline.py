@@ -22,13 +22,12 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from .cache import clean_cache, download_workspace, job_lock, retain_failed_cache
-from .cloud_run import normalize_language, normalize_output_format, normalize_transcription_context, normalize_transcription_detail, transcription_variant
+from .cloud_run import normalize_language, normalize_output_format, normalize_transcription_context, normalize_transcription_model, normalize_transcription_detail, transcription_variant
+from .models import configured_model, model_spec
 from .drive_lookup import local_drive, scan_drive
 from .engine import (
     SUPPORTED_AUDIO_SUFFIXES,
     clock,
-    configured_model,
-    model_provider,
     hash_file,
     transcribe_file,
 )
@@ -303,9 +302,8 @@ def transcribe(
     ):
         raise ValueError("A Drive transcript file ID requires remote replacement mode")
     model = model or configured_model()
+    normalize_transcription_model(model, prompt, keywords=keywords, language=language)
     detail = normalize_transcription_detail(model, detail)
-    if model_provider(model) == "Google" and prompt:
-        raise ValueError("Gemini transcription supports keywords rather than free-form prompts")
     keep_failed = retain_failed_cache()
     cache = cache_root()
     cache.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -370,7 +368,7 @@ def _transcribe_locked(
         old = data.decode("utf-8-sig")
         previous_sha = source_fingerprint(old)
         if previous_sha == source_sha:
-            if (not replace_existing and model_provider(model) == "Google"
+            if (not replace_existing and model_spec(model).separate_output
                     and ((transcript_model(old) or {}).get("model_id") != model or transcript_detail(old) != detail)):
                 return {"ok": False, "status": "destination_conflict", "transcript": destination}
             matches.append((destination, old, hashlib.sha256(data).hexdigest()))
@@ -440,7 +438,7 @@ def _transcribe_locked(
                     source_filename=source_filename or manifest["source_filename"],
                     source_size_bytes=manifest["source_size"],
                     duration_seconds=manifest["duration_seconds"],
-                    provider=model_provider(manifest["model"]),
+                    provider=model_spec(manifest["model"]).provider,
                     model_id=manifest["model"],
                     completed_at=datetime.now(timezone.utc),
                     detected_languages=detected_languages,

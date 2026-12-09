@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from pathlib import Path
 
 from .drive_mcp import DriveApprovalRequired, DriveMCPError, quote_query
-from .provenance import source_fingerprint, transcript_detail, transcript_model, transcript_run
+from .models import configured_model
+from .provenance import can_upgrade_transcript, source_fingerprint, transcript_detail, transcript_model, transcript_run
 
 
 TEXT_QUERY = "trashed = false and (mimeType = 'text/plain' or mimeType = 'text/markdown')"
@@ -68,7 +70,9 @@ def list_transcriptions(drive, *, page_token: str = "", scope: str = "accessible
         query += " and (" + " or ".join("fullText contains " + quote_query(t) for t in terms if t) + ")"
     page = drive.search_page(query, page_token, page_size=20)
     items, seen = [], set()
+    default_model = configured_model()
     unreadable = 0
+    failures = Counter()
     for record in page.get("files", []):
         file_id = record["id"]
         if file_id in seen:
@@ -78,8 +82,15 @@ def list_transcriptions(drive, *, page_token: str = "", scope: str = "accessible
             candidate = read_candidate(drive, record)
         except DriveApprovalRequired:
             raise
-        except DriveMCPError:
+        except DriveMCPError as exc:
             unreadable += 1
+            # Only local, fixed error categories are returned; never the
+            # provider's error body, file content or credential information.
+            reason = exc.reason
+            if reason not in {"provider_tool_error", "provider_internal_error", "invalid_response", "sdk_or_transport_error",
+                              "invalid_metadata", "download_size_limit", "download_integrity_error"}:
+                reason = "drive_error"
+            failures[reason] += 1
             continue
         if not candidate or not candidate[1]:
             continue
@@ -105,10 +116,15 @@ def list_transcriptions(drive, *, page_token: str = "", scope: str = "accessible
                       "shared_with_me": shared_with_me, "shared_with_me_time": shared_at,
                       "shared_drive_id": record.get("sharedDriveId"),
                       "source_drive_file_id": recorded_id, "source_sha256": sha,
-                      "model": transcript_model(text), "detail": transcript_detail(text)})
+                      "model": transcript_model(text), "detail": transcript_detail(text),
+                      "output_format": Path(record["title"]).suffix.lower()[1:],
+                      "upgrade_candidate_model": default_model if can_upgrade_transcript(text, default_model) else None})
     return {"transcriptions": items, "scope": scope, "search_mode": "all_text" if scan_all else "indexed",
             "next_page_token": page.get("nextPageToken") or None,
             "incomplete_search": bool(page.get("incompleteSearch")),
             "unreadable_candidates": unreadable, "candidates_checked": len(seen),
+            "page_verification": "incomplete" if unreadable or page.get("incompleteSearch") else "checked",
+            "read_failure_reasons": dict(failures),
             "history_basis": "currently_accessible_verified_footer",
+            "source_audio_verified": False,
             "absence_proven": False}

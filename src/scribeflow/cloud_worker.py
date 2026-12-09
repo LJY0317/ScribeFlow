@@ -17,7 +17,7 @@ from .drive_mcp import DriveApprovalRequired, DriveDownloadTooLarge, DriveMCPErr
 from .drive_transcription import DriveTranscriptionError, transcribe_drive
 from .linked_drive import DriveCredential
 from .pipeline import NoSpeechDetectedError
-from .engine import configured_model, model_provider
+from .models import configured_model, model_spec
 from .gemini_transcribe import GeminiTranscriptionError
 from .cloud_grant import GrantCheckpoint, ConnectionRevoked, ConnectionCheckFailed, valid_grant_key
 
@@ -55,9 +55,9 @@ def run_job() -> dict:
 
     if not re.fullmatch(r"[A-Za-z0-9_-]{20,}", file_id):
         raise ValueError("SCRIBEFLOW_SOURCE_FILE_ID must be a Google Drive file ID")
-    model = normalize_transcription_model(os.environ.get("SCRIBEFLOW_REQUEST_MODEL", ""), prompt)
+    model = normalize_transcription_model(os.environ.get("SCRIBEFLOW_REQUEST_MODEL", ""), prompt, keywords=keywords, language=language)
     detail = normalize_transcription_detail(model or configured_model(), os.environ.get("SCRIBEFLOW_REQUEST_DETAIL", "plain"))
-    if not reuse_only and model_provider(model or configured_model()) == "OpenAI" and not os.environ.get("OPENAI_API_KEY"):
+    if not reuse_only and model_spec(model).provider == "OpenAI" and not os.environ.get("OPENAI_API_KEY"):
         raise ValueError("OPENAI_API_KEY is not configured")
     if not envelope or not os.environ.get("SCRIBEFLOW_REQUEST_OWNER"):
         raise ValueError("A connected Google account is required for a transcription job")
@@ -103,7 +103,7 @@ def _result_summary(result: dict) -> dict:
                "output_format": result.get("output_format") or os.environ.get("SCRIBEFLOW_OUTPUT_FORMAT", "txt")}
     if os.environ.get("SCRIBEFLOW_REUSE_ONLY") == "true":
         summary["reuse_only"] = True
-    for field in ("model", "previous_model", "error_code"):
+    for field in ("model", "requested_model", "detail", "upgrade_candidate_model", "previous_model", "error_code"):
         if result.get(field):
             summary[field] = result[field]
     file_id = result.get("transcript_file_id")

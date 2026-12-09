@@ -238,7 +238,7 @@ class DeduplicatingCloudRunJobs:
         state = pending_state(document)
         if state == "done":
             saved = json.loads(fields["result"]["stringValue"])
-            result = {k: saved[k] for k in ("output_format", "model", "previous_model", "transcript_file_id") if k in saved}
+            result = {k: saved[k] for k in ("output_format", "model", "requested_model", "detail", "previous_model", "transcript_file_id") if k in saved}
             result.update(result=saved["status"], transcript_url=saved.get("url"))
             return result
         summary = pending_result(state, fields.get("output_format", {}).get("stringValue"))
@@ -325,7 +325,7 @@ class DeduplicatingCloudRunJobs:
         normalized, prompt = normalize_transcription_context(keywords, prompt)
         language = normalize_language(language)
         output_format = normalize_output_format(output_format)
-        model = normalize_transcription_model(model, prompt)
+        model = normalize_transcription_model(model, prompt, keywords=normalized, language=language)
         detail = normalize_transcription_detail(model, detail)
         if not isinstance(retry, bool):
             raise ValueError("retry must be a boolean")

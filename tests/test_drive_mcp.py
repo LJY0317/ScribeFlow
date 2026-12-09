@@ -110,6 +110,7 @@ class DriveMCPTests(unittest.TestCase):
         with self.assertRaisesRegex(DriveMCPError, "failed") as caught:
             _object_result(SimpleNamespace(is_error=True, content=content), "get_file_metadata")
         self.assertNotIn("test-file", str(caught.exception))
+        self.assertEqual(caught.exception.reason, "provider_tool_error")
         empty = SimpleNamespace(is_error=False, structured_content=None, content=[])
         self.assertEqual(_object_result(empty, "trash_file"), {})
         with self.assertRaises(DriveMCPError):
@@ -210,6 +211,26 @@ class DriveMCPTests(unittest.TestCase):
             self.assertEqual(output.read_bytes(), audio)
             self.assertGreater(call.call_args.kwargs["response_limit"], len(audio))
             self.assertEqual(call.call_args.args, ("download_file_content", {"fileId": "audio"}))
+
+    def test_internal_rpc_error_is_classified_without_private_details(self):
+        from mcp.shared.exceptions import MCPError
+        with patch("fastmcp.Client") as client, patch("fastmcp.client.transports.StreamableHttpTransport"):
+            connected = client.return_value.__aenter__.return_value
+            connected.call_tool = AsyncMock(side_effect=MCPError(-32603, "private provider message", {"private": "body"}))
+            with self.assertRaises(DriveMCPError) as caught:
+                self.drive.read_blob({"id": "text", "fileSize": "1"})
+            self.assertEqual(caught.exception.reason, "provider_internal_error")
+            self.assertIn("-32603", str(caught.exception))
+            self.assertNotIn("private", str(caught.exception))
+            connected.call_tool.assert_awaited_once()
+
+    def test_invalid_base64_is_classified_without_payload(self):
+        with patch.object(self.drive, "call", return_value={"id": "text", "content": "?xx?"}) as call:
+            with self.assertRaises(DriveMCPError) as caught:
+                self.drive.read_blob({"id": "text", "fileSize": "1"})
+            self.assertEqual(caught.exception.reason, "download_integrity_error")
+            self.assertNotIn("?xx?", str(caught.exception))
+            call.assert_called_once()
 
     def test_incomplete_or_wrong_download_is_not_accepted(self):
         with patch.object(self.drive, "call", return_value={"id": "other", "content": "YQ=="}):

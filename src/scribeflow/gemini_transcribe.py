@@ -8,13 +8,8 @@ from pathlib import Path
 
 from .provenance import provider_observations
 
-MODEL = "gemini-3.5-transcribe"
-# Application limits, not guaranteed provider limits. A 26m07s/38.33 MB
-# plain request passed; 44m45s returned STOP with no parts.
-MAX_SECONDS = 1500
-MAX_BYTES = 38_000_000
-TARGET_BYTES = 37_000_000
-DETAIL_MAX_SECONDS = 125
+from .models import GEMINI_MODEL as MODEL
+
 MIME_TYPES = {
     ".flac": "audio/flac", ".mp3": "audio/mp3", ".mp4": "audio/mp4",
     ".mpeg": "audio/mpeg", ".mpga": "audio/mpga", ".m4a": "audio/m4a",
@@ -62,12 +57,13 @@ def create_client():
 
 
 def transcribe_chunk(client, audio: Path, *, language: str, keywords: tuple[str, ...],
-                     detail: str = "plain", chunk_index: int = 1,
+                     model: str = MODEL, prompt: str = "", detail: str = "plain", chunk_index: int = 1,
                      observations: dict | None = None):
     from google.genai import types
 
-    from .cloud_run import normalize_transcription_detail
-    normalize_transcription_detail(MODEL, detail)
+    from .cloud_run import normalize_transcription_model, normalize_transcription_detail
+    normalize_transcription_model(model, prompt, keywords=keywords, language=language)
+    normalize_transcription_detail(model, detail)
     speakers = detail in ("speakers", "speakers_and_words")
     words = detail in ("words", "speakers_and_words")
     config = {"mode": "VERBATIM"}
@@ -83,7 +79,7 @@ def transcribe_chunk(client, audio: Path, *, language: str, keywords: tuple[str,
     if keywords:
         config["custom_vocabulary"] = list(keywords)
     response = client.models.generate_content(
-        model=MODEL,
+        model=model,
         contents=[types.Part.from_bytes(
             data=audio.read_bytes(), mime_type=MIME_TYPES[audio.suffix.lower()],
         )],
@@ -144,3 +140,13 @@ def transcribe_chunk(client, audio: Path, *, language: str, keywords: tuple[str,
             raise GeminiTranscriptionError("gemini_empty_response")
         raise GeminiTranscriptionError("gemini_no_parts")
     return "\n".join(texts), languages
+
+
+def confirmed_split_reason(exc: Exception, duration: float) -> str | None:
+    if isinstance(exc, GeminiTranscriptionError):
+        if exc.code in ("gemini_max_tokens", "gemini_continuation_required") or (
+                exc.code == "gemini_empty_response" and duration > 120):
+            return exc.code
+        return None
+    from google.genai.errors import ClientError
+    return "http_413" if isinstance(exc, ClientError) and exc.code == 413 else None

@@ -12,11 +12,14 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from scribeflow.engine import (
-    MAX_UPLOAD_BYTES, auto_chunk_seconds, clock, plan_chunks,
+    auto_chunk_seconds, clock, plan_chunks,
     plan_audio_chunks, prepare_stream_copy_chunks, publish_prepared_chunk,
     transcribe_file,
 )
 from scribeflow.credentials import get_api_key
+from scribeflow.models import RequestLimits, OPENAI_MODEL, model_limits
+
+MAX_UPLOAD_BYTES = model_limits(OPENAI_MODEL).max_bytes
 
 
 class ChunkTests(unittest.TestCase):
@@ -104,7 +107,7 @@ class LosslessAudioTests(unittest.TestCase):
             source = self.make_audio(root, ".m4a")
             original = source.read_bytes()
             captured = []
-            with patch("scribeflow.engine.get_api_key", return_value="test"):
+            with patch("scribeflow.openai_transcribe.get_api_key", return_value="test"):
                 with patch("openai.OpenAI", return_value=self.fake_client(captured)):
                     transcribe_file(source, root / "output")
             self.assertEqual(captured, [(".m4a", original)])
@@ -133,7 +136,7 @@ class LosslessAudioTests(unittest.TestCase):
             captured = []
             check = Mock(side_effect=[None, ConnectionRevoked("revoked")])
             with patch("scribeflow.engine.detect_silence_cut", return_value=None), \
-                 patch("scribeflow.engine.get_api_key", return_value="test"), \
+                 patch("scribeflow.openai_transcribe.get_api_key", return_value="test"), \
                  patch("openai.OpenAI", return_value=self.fake_client(captured)):
                 with self.assertRaises(ConnectionRevoked):
                     transcribe_file(source, root / "output", chunk_seconds=5, overlap_seconds=0, before_request=check)
@@ -160,7 +163,7 @@ class LosslessAudioTests(unittest.TestCase):
                     audio_transcription=types.Transcription(text="테스트 결과", language_code="ko-KR"),
                 )]),
             )])
-            with patch("scribeflow.engine.get_api_key") as key, \
+            with patch("scribeflow.openai_transcribe.get_api_key") as key, \
                  patch("scribeflow.gemini_transcribe.create_client") as create:
                 generate = create.return_value.models.generate_content
                 generate.return_value = response
@@ -187,7 +190,7 @@ class LosslessAudioTests(unittest.TestCase):
 
     def test_gemini_conservative_cap_applies_below_byte_limit(self):
         from google.genai import types
-        from scribeflow.gemini_transcribe import MODEL, MAX_SECONDS
+        from scribeflow.gemini_transcribe import MODEL
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = self.make_audio(root, ".m4a", duration=260)
@@ -195,7 +198,7 @@ class LosslessAudioTests(unittest.TestCase):
             self.assertLess(len(original), MAX_UPLOAD_BYTES)
             response = types.GenerateContentResponse(candidates=[types.Candidate(
                 finish_reason="STOP", content=types.Content(parts=[types.Part(text="speech")]))])
-            with patch("scribeflow.gemini_transcribe.MAX_SECONDS", 125), \
+            with patch("scribeflow.engine.model_limits", return_value=RequestLimits(38_000_000, 37_000_000, 125, 0.98)), \
                  patch("scribeflow.gemini_transcribe.create_client") as create:
                 generate = create.return_value.models.generate_content
                 generate.return_value = response
@@ -220,8 +223,7 @@ class LosslessAudioTests(unittest.TestCase):
                 finish_reason="STOP", content=types.Content(parts=[types.Part(
                     text="speech", audio_transcription=types.Transcription(
                         text="speech", speaker_label="spk_1"))]))])
-            with patch("scribeflow.engine.MAX_UPLOAD_BYTES", size // 2), \
-                 patch("scribeflow.engine.CHUNK_TARGET_BYTES", size // 3), \
+            with patch("scribeflow.engine.model_limits", side_effect=lambda model="", detail="plain": model_limits(model, detail) if detail == "plain" else RequestLimits(size // 2, size // 3, 125, margin_seconds=5)), \
                  patch("scribeflow.gemini_transcribe.create_client") as create:
                 generate = create.return_value.models.generate_content
                 generate.return_value = response
@@ -308,7 +310,7 @@ class LosslessAudioTests(unittest.TestCase):
             source = self.make_audio(root, ".m4a", duration=12)
             for status, expected in ((413, 3), (401, 1)):
                 with self.subTest(status=status), \
-                     patch("scribeflow.engine.get_api_key", return_value="test"), \
+                     patch("scribeflow.openai_transcribe.get_api_key", return_value="test"), \
                      patch("openai.OpenAI") as client:
                     create = client.return_value.audio.transcriptions.create
                     exc = APIStatusError("provider response", response=httpx.Response(
@@ -332,7 +334,7 @@ class LosslessAudioTests(unittest.TestCase):
             client = SimpleNamespace(
                 audio=SimpleNamespace(transcriptions=SimpleNamespace(create=create))
             )
-            with patch("scribeflow.engine.get_api_key", return_value="test"), \
+            with patch("scribeflow.openai_transcribe.get_api_key", return_value="test"), \
                  patch("openai.OpenAI", return_value=client):
                 transcribe_file(source, root / "auto")
                 transcribe_file(source, root / "korean", language="ko")
@@ -352,8 +354,8 @@ class LosslessAudioTests(unittest.TestCase):
                 "-map", "0:a", "-map", "1:a",
                 "-c:a", "aac", str(source),
             ], check=True, capture_output=True)
-            with patch("scribeflow.engine.get_api_key", return_value="test"), \
-                 patch("scribeflow.engine.MAX_UPLOAD_BYTES", 1):
+            with patch("scribeflow.openai_transcribe.get_api_key", return_value="test"), \
+                 patch("scribeflow.engine.model_limits", return_value=RequestLimits(1, 1)):
                 with self.assertRaisesRegex(ValueError, "다중 오디오 트랙"):
                     transcribe_file(source, root / "output")
             self.assertFalse((root / "output").exists())
@@ -365,11 +367,10 @@ class LosslessAudioTests(unittest.TestCase):
                 source = self.make_audio(root, suffix)
                 original = source.read_bytes()
                 captured = []
-                with patch("scribeflow.engine.MAX_UPLOAD_BYTES", 80_000):
-                    with patch("scribeflow.engine.CHUNK_TARGET_BYTES", 70_000):
-                        with patch("scribeflow.engine.get_api_key", return_value="test"):
-                            with patch("openai.OpenAI", return_value=self.fake_client(captured)):
-                                transcribe_file(source, root / "output", retain_chunks=(suffix == ".mp3"))
+                with patch("scribeflow.engine.model_limits", return_value=RequestLimits(80_000, 70_000)):
+                    with patch("scribeflow.openai_transcribe.get_api_key", return_value="test"):
+                        with patch("openai.OpenAI", return_value=self.fake_client(captured)):
+                            transcribe_file(source, root / "output", retain_chunks=(suffix == ".mp3"))
                 self.assertGreater(len(captured), 1)
                 self.assertEqual(source.read_bytes(), original)
                 self.assertTrue(all(ext == suffix for ext, _ in captured))
@@ -440,19 +441,18 @@ class LosslessAudioTests(unittest.TestCase):
             output = root / "output"
             captured = []
             client = self.fake_client(captured)
-            with patch("scribeflow.engine.MAX_UPLOAD_BYTES", 80_000):
-                with patch("scribeflow.engine.CHUNK_TARGET_BYTES", 70_000):
-                    with patch("scribeflow.engine.get_api_key", return_value="test"):
-                        with patch("openai.OpenAI", return_value=client):
-                            with patch(
-                                "scribeflow.engine.publish_prepared_chunk",
-                                side_effect=OSError("simulated interrupted copy"),
-                            ):
-                                with self.assertRaisesRegex(OSError, "interrupted"):
-                                    transcribe_file(source, output)
-                            self.assertTrue((output / "manifest.json").is_file())
-                            self.assertEqual(captured, [])
-                            transcribe_file(source, output)
+            with patch("scribeflow.engine.model_limits", return_value=RequestLimits(80_000, 70_000)):
+                with patch("scribeflow.openai_transcribe.get_api_key", return_value="test"):
+                    with patch("openai.OpenAI", return_value=client):
+                        with patch(
+                            "scribeflow.engine.publish_prepared_chunk",
+                            side_effect=OSError("simulated interrupted copy"),
+                        ):
+                            with self.assertRaisesRegex(OSError, "interrupted"):
+                                transcribe_file(source, output)
+                        self.assertTrue((output / "manifest.json").is_file())
+                        self.assertEqual(captured, [])
+                        transcribe_file(source, output)
             self.assertGreater(len(captured), 1)
             self.assertEqual(source.read_bytes(), original)
             self.assertTrue(all(
@@ -485,7 +485,7 @@ class LosslessAudioTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / "recording.wma"
             source.write_bytes(b"not audio")
-            with patch("scribeflow.engine.get_api_key", return_value="test"):
+            with patch("scribeflow.openai_transcribe.get_api_key", return_value="test"):
                 with patch("scribeflow.engine.inspect_audio", return_value={
                     "size_bytes": 42, "duration_seconds": 10,
                 }):

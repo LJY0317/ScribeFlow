@@ -14,29 +14,15 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from .credentials import get_api_key
-from . import gemini_transcribe
-from .cloud_run import normalize_transcription_detail
-from .provenance import build_revision, provider_observations
+from . import gemini_transcribe, openai_transcribe
+from .cloud_run import normalize_transcription_model, normalize_transcription_detail
+from .models import configured_model, model_spec, model_limits
+from .provenance import build_revision
 from . import __version__
 
-MODEL = "gpt-transcribe"
-MAX_UPLOAD_BYTES = 25_000_000  # OpenAI file limit in bytes.
-CHUNK_TARGET_BYTES = 24_000_000  # Headroom for stream-copied container overhead.
 SUPPORTED_AUDIO_SUFFIXES = frozenset({
     ".flac", ".mp3", ".mp4", ".mpeg", ".mpga", ".m4a", ".ogg", ".wav", ".webm",
 })
-
-
-def configured_model() -> str:
-    model = os.environ.get("SCRIBEFLOW_TRANSCRIPTION_MODEL", "").strip() or MODEL
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]*", model):
-        raise ValueError("SCRIBEFLOW_TRANSCRIPTION_MODEL must be a model ID")
-    return model
-
-
-def model_provider(model: str) -> str:
-    return "Google" if model == gemini_transcribe.MODEL else "OpenAI"
 
 
 def auto_chunk_seconds(
@@ -44,23 +30,16 @@ def auto_chunk_seconds(
     target_bytes: int | None = None, headroom: float = 0.85,
 ) -> int:
     """Estimate a copy-only chunk length; actual bytes are checked before upload."""
-    max_bytes = MAX_UPLOAD_BYTES if max_bytes is None else max_bytes
-    target_bytes = CHUNK_TARGET_BYTES if target_bytes is None else target_bytes
+    limits = model_limits()
+    max_bytes = limits.max_bytes if max_bytes is None else max_bytes
+    target_bytes = limits.target_bytes if target_bytes is None else target_bytes
     if size_bytes <= max_bytes:
         return max(1, int(duration) + 1)
     return max(1, int(duration * target_bytes / size_bytes * headroom))
 
 
-def split_failure(exc: Exception, duration: float, gemini: bool) -> bool:
-    """Only explicit completed, size-related or output-limited responses."""
-    if gemini:
-        if isinstance(exc, gemini_transcribe.GeminiTranscriptionError):
-            return (exc.code in ("gemini_max_tokens", "gemini_continuation_required")
-                    or (exc.code == "gemini_empty_response" and duration > 120))
-        from google.genai.errors import ClientError
-        return isinstance(exc, ClientError) and exc.code == 413
-    from openai import APIStatusError
-    return isinstance(exc, APIStatusError) and exc.status_code == 413
+# Static adapters; no plugin loader or provider discovery at runtime.
+_ADAPTERS = {"OpenAI": openai_transcribe, "Google": gemini_transcribe}
 
 
 MAX_FALLBACK_DEPTH = 2
@@ -276,7 +255,7 @@ def prepare_stream_copy_chunks(
     conversion or audio re-encoding.
     """
     seconds = initial_seconds
-    target_bytes = CHUNK_TARGET_BYTES if target_bytes is None else target_bytes
+    target_bytes = model_limits().target_bytes if target_bytes is None else target_bytes
     with tempfile.TemporaryDirectory(prefix="scribeflow-copy-") as directory:
         scratch = Path(directory)
         while True:
@@ -342,18 +321,11 @@ def transcribe_file(
     *, model: str | None = None, retain_chunks: bool = True, detail: str = "plain", before_request=None,
 ) -> Path:
     """Transcribe the original file when possible, otherwise stream-copy chunks."""
-    model = model if model is not None else configured_model()
-    gemini = model == gemini_transcribe.MODEL
+    model = model or configured_model()
+    spec = model_spec(model)
+    adapter = _ADAPTERS[spec.provider]
+    normalize_transcription_model(model, prompt, keywords=keywords, language=language)
     detail = normalize_transcription_detail(model, detail)
-    if gemini and prompt:
-        raise ValueError("Gemini transcription supports keywords, not arbitrary context prompts.")
-    api_key = None if gemini else get_api_key()
-    if not gemini and not api_key:
-        raise RuntimeError(
-            "API 키가 없습니다. macOS에서는 'scribeflow auth set' 명령으로 "
-            "키체인에 저장하거나 OPENAI_API_KEY 환경변수를 설정하세요."
-        )
-
     source = source.expanduser().resolve(strict=True)
     output = output.expanduser().resolve()
     info = inspect_audio(source)
@@ -367,11 +339,8 @@ def transcribe_file(
     if overlap_seconds < 0:
         raise ValueError("겹침 길이는 0초 이상이어야 합니다.")
 
-    large_gemini = gemini and detail == "plain"
-    max_bytes = gemini_transcribe.MAX_BYTES if large_gemini else MAX_UPLOAD_BYTES
-    target_bytes = gemini_transcribe.TARGET_BYTES if large_gemini else CHUNK_TARGET_BYTES
-    max_seconds = (gemini_transcribe.MAX_SECONDS if large_gemini
-                   else gemini_transcribe.DETAIL_MAX_SECONDS if gemini else None)
+    limits = model_limits(model, detail)
+    max_bytes, target_bytes, max_seconds = limits.max_bytes, limits.target_bytes, limits.max_seconds
     direct = info["size_bytes"] <= max_bytes and (
         chunk_seconds is None or chunk_seconds >= info["duration_seconds"]
     ) and (max_seconds is None or info["duration_seconds"] <= max_seconds)
@@ -428,10 +397,10 @@ def transcribe_file(
             seconds = chunk_seconds if chunk_seconds is not None else auto_chunk_seconds(
                 info["duration_seconds"], info["size_bytes"],
                 max_bytes=max_bytes, target_bytes=target_bytes,
-                headroom=0.98 if large_gemini else 0.85,
+                headroom=limits.headroom,
             )
             if max_seconds is not None:
-                seconds = min(seconds, max_seconds - (0 if large_gemini else 5))
+                seconds = min(seconds, max_seconds - limits.margin_seconds)
             # Validate the complete split off to the side before touching the
             # resumable output directory. A crash during preflight cannot leave
             # audio_chunks without a manifest and permanently block retry.
@@ -504,15 +473,11 @@ def transcribe_file(
             if not (0 < audio_path.stat().st_size <= max_bytes):
                 raise ValueError(f"{name} audio chunk exceeds the validated upload cap")
             if max_seconds is not None and chunk.duration > max_seconds:
-                raise ValueError("Existing Gemini chunk exceeds the current duration cap")
+                raise ValueError("Existing audio chunk exceeds the current model duration cap")
             if before_request is not None:
                 before_request()
             if client is None:
-                if gemini:
-                    client = gemini_transcribe.create_client()
-                else:
-                    from openai import OpenAI
-                    client = OpenAI(api_key=api_key, max_retries=0)
+                client = adapter.create_client()
             print(f"[{name}] {clock(chunk.start)}~{clock(chunk.end)} transcription request",
                   file=sys.stderr, flush=True)
             # Write before the provider call. No automatic replay after an
@@ -523,34 +488,17 @@ def transcribe_file(
             if revision := build_revision():
                 observations["build_revision"] = revision
             try:
-                if gemini:
-                    text, detected_languages = gemini_transcribe.transcribe_chunk(
-                        client, audio_path, language=language, keywords=keywords,
-                        observations=observations,
-                        **({"detail": detail, "chunk_index": chunk.index} if detail != "plain" else {}),
-                    )
-                else:
-                    payload = {"model": model}
-                    if language != "auto":
-                        payload["languages"] = [language]
-                    if keywords:
-                        payload["keywords"] = list(keywords)
-                    if prompt:
-                        payload["prompt"] = prompt
-                    with audio_path.open("rb") as audio:
-                        response = client.audio.transcriptions.create(file=audio, **payload)
-                    observations.update(provider_observations(response, gemini=False))
-                    text = getattr(response, "text", None)
-                    detected_languages = [
-                        d.get("code") if isinstance(d, dict) else getattr(d, "code", None)
-                        for d in getattr(response, "languages", None) or ()
-                    ]
+                text, detected_languages = adapter.transcribe_chunk(
+                    client, audio_path, model=model, language=language, keywords=keywords,
+                    prompt=prompt, detail=detail, chunk_index=chunk.index, observations=observations,
+                )
             except Exception as exc:
+                reason = adapter.confirmed_split_reason(exc, chunk.duration)
                 # Advanced speaker/word offsets remain segment-local. Keep
                 # their conservative limits and do not silently degrade them.
                 if (detail != "plain" or info["audio_tracks"] != 1
                         or depth >= MAX_FALLBACK_DEPTH or chunk.duration < 2
-                        or not split_failure(exc, chunk.duration, gemini)
+                        or reason is None
                         or remaining_budget() + 0.001 < chunk.duration):
                     raise
                 midpoint = (chunk.start + chunk.end) / 2
@@ -568,7 +516,6 @@ def transcribe_file(
                                   max(0.0, remaining_budget() - chunk.duration))
                     second_start = round(max(chunk.start, cut - overlap), 3)
                 observations["elapsed_seconds"] = round(time.monotonic() - started, 3)
-                reason = exc.code if isinstance(exc, gemini_transcribe.GeminiTranscriptionError) else "http_413"
                 state = {"state": "split", "ranges": [
                     [chunk.start, cut], [second_start, chunk.end],
                 ], "reason": reason, "request": observations}
@@ -610,7 +557,8 @@ def transcribe_file(
         for chunk in chunks:
             run_chunk(chunk, chunk.name, 0, direct)
     finally:
-        if gemini and client is not None:
-            client.close()
+        close = getattr(client, "close", None)
+        if callable(close):
+            close()
 
     return output

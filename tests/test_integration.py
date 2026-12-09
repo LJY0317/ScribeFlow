@@ -23,7 +23,11 @@ from scribeflow.provenance import source_fingerprint
 from scribeflow.quality import compare_transcripts
 from scribeflow.cloud_worker import run_job
 from scribeflow.drive_mcp import DriveMCP
-from scribeflow.engine import MAX_UPLOAD_BYTES, CHUNK_TARGET_BYTES, hash_file
+from scribeflow.engine import hash_file
+from scribeflow.models import RequestLimits, OPENAI_MODEL, model_limits
+
+MAX_UPLOAD_BYTES = model_limits(OPENAI_MODEL).max_bytes
+CHUNK_TARGET_BYTES = model_limits(OPENAI_MODEL).target_bytes
 from scribeflow.linked_drive import DriveCredential
 
 
@@ -66,7 +70,7 @@ class IntegratedTranscriptionTests(unittest.TestCase):
             original = audio.read_bytes()
             captured = []
             with patch("scribeflow.pipeline.cache_root", return_value=root / "cache"):
-                with patch("scribeflow.engine.get_api_key", return_value="test"):
+                with patch("scribeflow.openai_transcribe.get_api_key", return_value="test"):
                     client = self.fake_client(
                         captured, ([SimpleNamespace(code="ko"), SimpleNamespace(code="en")],),
                     )
@@ -108,23 +112,22 @@ class IntegratedTranscriptionTests(unittest.TestCase):
             audio = self.synthetic_audio(root, ".mp3")
             original = audio.read_bytes()
             captured = []
-            with patch("scribeflow.engine.MAX_UPLOAD_BYTES", 80_000):
-                with patch("scribeflow.engine.CHUNK_TARGET_BYTES", 70_000):
-                    with patch("scribeflow.pipeline.cache_root", return_value=root / "cache"):
-                        with patch("scribeflow.engine.get_api_key", return_value="test"):
-                            client = self.fake_client(
-                                captured,
-                                ([{"code": "ko"}], [{"code": "en"}, {"code": "ko"}, {"code": "ja"}]),
-                            )
-                            with patch("openai.OpenAI", return_value=client) as connect:
-                                with patch(
-                                    "scribeflow.pipeline._publish_local",
-                                    side_effect=OSError("interrupted write"),
-                                ):
-                                    with self.assertRaisesRegex(OSError, "interrupted write"):
-                                        transcribe(str(audio))
-                                result = transcribe(str(audio))
-                                connect.assert_called_once()
+            with patch("scribeflow.engine.model_limits", return_value=RequestLimits(80_000, 70_000)):
+                with patch("scribeflow.pipeline.cache_root", return_value=root / "cache"):
+                    with patch("scribeflow.openai_transcribe.get_api_key", return_value="test"):
+                        client = self.fake_client(
+                            captured,
+                            ([{"code": "ko"}], [{"code": "en"}, {"code": "ko"}, {"code": "ja"}]),
+                        )
+                        with patch("openai.OpenAI", return_value=client) as connect:
+                            with patch(
+                                "scribeflow.pipeline._publish_local",
+                                side_effect=OSError("interrupted write"),
+                            ):
+                                with self.assertRaisesRegex(OSError, "interrupted write"):
+                                    transcribe(str(audio))
+                            result = transcribe(str(audio))
+                            connect.assert_called_once()
             self.assertEqual(result["status"], "created")
             self.assertGreater(len(captured), 1)
             self.assertTrue(all(
@@ -253,7 +256,7 @@ class DriveByteLimitContractTests(unittest.TestCase):
             with patch.object(DriveMCP, "call", autospec=True, side_effect=drive.call), \
                  patch("scribeflow.pipeline.local_drive", return_value=adapter), \
                  patch("scribeflow.pipeline.cache_root", return_value=root / "cache"), \
-                 patch("scribeflow.engine.get_api_key", return_value="synthetic"), \
+                 patch("scribeflow.openai_transcribe.get_api_key", return_value="synthetic"), \
                  patch("openai.OpenAI", return_value=self.capture_client(uploads)):
                 result = transcribe(url, output_format="md")
                 reused = transcribe(url, output_format="txt")

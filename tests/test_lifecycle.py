@@ -15,7 +15,8 @@ from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
 from scribeflow.cache import cache_stats, clean_cache, retain_failed_cache
-from scribeflow.engine import MODEL, hash_file, transcribe_file
+from scribeflow.engine import hash_file, transcribe_file
+from scribeflow.models import OPENAI_MODEL as MODEL, RequestLimits
 from scribeflow.pipeline import NoSpeechDetectedError, transcribe
 from scribeflow.provenance import source_fingerprint
 
@@ -236,11 +237,10 @@ class AudioChunkCleanupTests(unittest.TestCase):
             client = SimpleNamespace(
                 audio=SimpleNamespace(transcriptions=SimpleNamespace(create=create))
             )
-            with patch("scribeflow.engine.MAX_UPLOAD_BYTES", 80_000):
-                with patch("scribeflow.engine.CHUNK_TARGET_BYTES", 70_000):
-                    with patch("scribeflow.engine.get_api_key", return_value="test"):
-                        with patch("openai.OpenAI", return_value=client):
-                            transcribe_file(audio, root / "job")
+            with patch("scribeflow.engine.model_limits", return_value=RequestLimits(80_000, 70_000)):
+                with patch("scribeflow.openai_transcribe.get_api_key", return_value="test"):
+                    with patch("openai.OpenAI", return_value=client):
+                        transcribe_file(audio, root / "job")
             self.assertGreater(len(submitted), 1)
             self.assertEqual(audio.read_bytes(), original)
             self.assertEqual(list((root / "job" / "audio_chunks").iterdir()), [])

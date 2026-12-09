@@ -6,11 +6,11 @@ import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from .cloud_run import normalize_output_format, normalize_transcription_detail, transcription_variant
+from .cloud_run import normalize_output_format, normalize_transcription_model, normalize_transcription_detail, transcription_variant
 from .drive_mcp import DriveMCP, quote_query
 from .drive_history import find_moved_matches, read_candidate as _read_candidate
-from .engine import SUPPORTED_AUDIO_SUFFIXES, configured_model
-from .gemini_transcribe import MODEL as GEMINI_MODEL
+from .engine import SUPPORTED_AUDIO_SUFFIXES
+from .models import configured_model, model_spec
 from .linked_drive import can_add_to_folder
 from .pipeline import transcribe
 from .provenance import can_upgrade_transcript, model_upgrade_recommended, source_fingerprint, transcript_model, transcript_detail
@@ -30,6 +30,17 @@ def _output(record: dict, status: str, model: str | None = None) -> dict:
             "transcript_file_id": file_id, "url": f"https://drive.google.com/file/d/{file_id}/view",
             "model": model, "transcript_name": record["title"],
             "transcript_parent_id": record.get("parentId")}
+
+
+def _reuse_output(record: dict, data: bytes, requested_model: str, source: dict) -> dict:
+    text = data.decode("utf-8-sig")
+    recorded_model = (transcript_model(text) or {}).get("model_id")
+    result = _output(record, "skipped_existing", recorded_model)
+    result.update(requested_model=requested_model, detail=transcript_detail(text),
+                  source_parent_id=source.get("parentId"))
+    if can_upgrade_transcript(text, requested_model):
+        result["upgrade_candidate_model"] = requested_model
+    return result
 
 
 def _matching(drive: DriveMCP, records: list[dict], source_sha: str) -> list[tuple[dict, bytes]]:
@@ -119,6 +130,7 @@ def publish_prepared(drive: DriveMCP, draft: PublicationDraft, *, reconcile: boo
     def output(record):
         status = ("replaced" if draft.replace_existing else "upgraded") if selected else "created"
         result = _output(record, status, draft.model)
+        result.update(requested_model=draft.model, detail=transcript_detail(data.decode("utf-8")))
         if status == "upgraded":
             result["previous_model"] = draft.previous_model
         result["source_parent_id"] = parent_id
@@ -183,9 +195,9 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
         raise DriveTranscriptionError("missing_etag", "Google MCP must provide an exact source ETag.")
     stem = name[:len(name) - len(suffix)]
     model = model or configured_model()
+    spec = model_spec(model)
+    normalize_transcription_model(model, hints.get("prompt", ""), keywords=hints.get("keywords", ()), language=hints.get("language", "auto"))
     detail = normalize_transcription_detail(model, detail)
-    if model == GEMINI_MODEL and hints.get("prompt"):
-        raise ValueError("Gemini transcription supports keywords rather than free-form prompts")
     if not output_name and (not replace_existing or detail != "plain"):
         stem += transcription_variant(model, detail)
     desired = output_name or stem + "." + output_format
@@ -226,12 +238,12 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
                                               "No matching existing transcript was found.")
             selected, old_data = match
         else:
-            if model == GEMINI_MODEL and any(
+            if spec.separate_output and any(
                 ((transcript_model(data.decode("utf-8-sig")) or {}).get("model_id") != model
                  or transcript_detail(data.decode("utf-8-sig")) != detail)
                 for _, data in matches
             ):
-                raise DriveTranscriptionError("destination_conflict", "Gemini output name is occupied by a different model or detail.")
+                raise DriveTranscriptionError("destination_conflict", "Model-specific output name is occupied by a different model or detail.")
             # Avoid a paid upgrade if any verified existing result is already
             # reusable (same, unknown, higher, or manually edited model output).
             reusable = [match for match in matches
@@ -243,8 +255,7 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
                 record, data = match
                 previous_model = (transcript_model(data.decode("utf-8-sig")) or {}).get("model_id")
                 if reusable or reuse_only or not _editable(record):
-                    return {**_output(record, "skipped_existing", previous_model),
-                            "source_parent_id": source.get("parentId")}
+                    return _reuse_output(record, data, model, source)
                 selected, old_data = match
                 output_format = Path(record["title"]).suffix.lower()[1:]
             elif any(record["title"] == desired for record in siblings):
@@ -260,7 +271,7 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
                     text = data.decode("utf-8-sig")
                     old_model = (transcript_model(text) or {}).get("model_id")
                     if (transcript_detail(text) == detail and
-                            (old_model == model or (model != GEMINI_MODEL and
+                            (old_model == model or (not spec.separate_output and
                              (model_upgrade_recommended(transcript_model(text), model) or
                               (old_model is None and record["title"] in names))))):
                         compatible.append((record, data))
@@ -268,11 +279,10 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
                 moved_match = _one(preferred or compatible)
                 if moved_match:
                     record, data = moved_match
-                    return {**_output(record, "skipped_existing", (transcript_model(data.decode("utf-8-sig")) or {}).get("model_id")),
-                            "source_parent_id": source.get("parentId")}
+                    return _reuse_output(record, data, model, source)
 
     if reuse_only:
-        return {"ok": True, "status": "reuse_not_found", "output_format": output_format}
+        return {"ok": True, "status": "reuse_not_found", "output_format": output_format, "requested_model": model}
 
     parent_id = source.get("parentId")
     if selected:

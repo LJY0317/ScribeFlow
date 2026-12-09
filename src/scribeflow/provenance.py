@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from . import __version__
+from .models import MODELS
 
 _FOOTER = re.compile(
     r"^(?:<!-- ScribeFlow Metadata: (?P<metadata>[^\r\n]*) -->\r?\n)?"
@@ -24,15 +25,6 @@ _MODEL_DETAILS = re.compile(
 )
 
 
-# Known, provider-documented migrations for ordinary file transcription only.
-# Do not rank arbitrary model names, dates, or special-purpose diarization models.
-# https://developers.openai.com/api/docs/guides/speech-to-text
-_MODEL_UPGRADES = {
-    "gpt-transcribe": frozenset({
-        "whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe",
-        "gpt-4o-mini-transcribe-2025-12-15", "gpt-4o-mini-transcribe-2025-03-20",
-    }),
-}
 _BODY_DIGEST = re.compile(r" \| Transcript SHA256: ([0-9a-f]{64})(?= \|)")
 
 
@@ -43,9 +35,10 @@ def _body_sha256(body: str) -> str:
 
 def model_upgrade_recommended(details: dict | None, current_model: str) -> bool:
     """Only explicitly supported upgrade pairs qualify; unknown models are kept."""
+    spec = MODELS.get(current_model)
     return bool(
-        details and details.get("provider") == "OpenAI"
-        and details.get("model_id") in _MODEL_UPGRADES.get(current_model, ())
+        spec and details and details.get("provider") == spec.provider
+        and details.get("model_id") in spec.upgrades_from
     )
 
 

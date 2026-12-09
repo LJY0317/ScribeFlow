@@ -120,7 +120,7 @@ class CloudGatewayTests(unittest.TestCase):
         self.assertEqual(set(tools), {"get_profile", "get_google_profile_photo", "search_drive_files",
                                     "list_google_shared_drives", "check_drive_file", "transcribe_audio",
                                     "retranscribe_audio", "get_transcription_status", "publish_transcription",
-                                    "list_transcriptions", "get_transcription_history"})
+                                    "list_transcriptions", "get_transcription_history", "get_transcription_capabilities"})
         self.assertTrue(tools["list_transcriptions"].annotations.read_only_hint)
         self.assertTrue(tools["get_transcription_history"].annotations.read_only_hint)
         self.assertEqual(tools["get_profile"].meta["openai/profile"], True)
@@ -148,7 +148,8 @@ class CloudGatewayTests(unittest.TestCase):
             self.assertNotIn("output_format", tool.parameters.get("required", []))
             self.assertIn("'txt'", tool.description)
             self.assertIn("'md'", tool.description)
-            self.assertEqual(tool.parameters["properties"]["model"]["enum"], ["", "gpt-transcribe", "gemini-3.5-transcribe"])
+            self.assertEqual(tool.parameters["properties"]["model"]["type"], "string")
+            self.assertNotIn("enum", tool.parameters["properties"]["model"])
             detail = tool.parameters["properties"]["detail"]
             self.assertEqual(detail["default"], "plain")
             self.assertEqual(detail["enum"], ["plain", "speakers", "words", "speakers_and_words"])
@@ -161,6 +162,25 @@ class CloudGatewayTests(unittest.TestCase):
         self.assertNotIn("prompt", schema.get("required", []))
         self.assertNotIn("retry", schema.get("required", []))
         self.assertNotIn("language", schema.get("required", []))
+
+    def test_capabilities_and_default_are_configured_at_gateway_start(self):
+        from fastmcp import Client
+        from fastmcp.server.auth import AccessToken
+        server = self.server(SCRIBEFLOW_TRANSCRIPTION_MODEL="gemini-3.5-transcribe")
+        grant = AccessToken(token="synthetic", client_id="owner", scopes=[], expires_at=int(time.time()) + 3600,
+                            claims={"sub": "owner", "email": "owner@example.com", "email_verified": True})
+
+        async def check():
+            async with Client(server) as client:
+                with patch("fastmcp.server.dependencies.get_access_token", return_value=grant):
+                    result = (await client.call_tool("get_transcription_capabilities", {})).structured_content
+                    self.assertEqual(result["default_model"], "gemini-3.5-transcribe")
+                    self.assertFalse(result["reuse_only_default"])
+                    self.assertEqual(result["default_output_format"], "txt")
+                    self.assertEqual(len(result["models"]), 2)
+                    self.assertIn("speakers", result["models"][1]["details"])
+                    self.assertFalse(result["models"][1]["context_prompt"])
+        asyncio.run(check())
 
     def test_owner_verified_google_email_required(self):
         owner = "owner@example.com"
@@ -269,6 +289,7 @@ class CloudGatewayTests(unittest.TestCase):
                         launch.assert_called_once()
                         self.assertEqual(launch.call_args.kwargs["owner"], subject)
                         self.assertTrue(launch.call_args.kwargs["reuse_only"])
+                        self.assertEqual(launch.call_args.kwargs["model"], "gpt-transcribe")
                         envelope = launch.call_args.kwargs["drive_envelope"]
                         opened = DriveCredential.open(envelope, file_id)
                         self.assertEqual(opened.access_token, grant.token)

@@ -26,6 +26,10 @@ MAX_DIRECT_MCP_BYTES = 10_000_000
 class DriveMCPError(RuntimeError):
     """A failed or unverified MCP operation; never retry a write implicitly."""
 
+    def __init__(self, message: str, *, reason: str = "drive_error"):
+        super().__init__(message)
+        self.reason = reason
+
 
 class DriveApprovalRequired(DriveMCPError):
     """Google requested human approval, but this execution cannot collect it."""
@@ -66,7 +70,7 @@ def quote_query(value: str) -> str:
 
 def _object_result(result, tool: str) -> dict:
     if result.is_error:
-        raise DriveMCPError(f"Google Drive MCP {tool} failed")
+        raise DriveMCPError(f"Google Drive MCP {tool} failed", reason="provider_tool_error")
     data = result.structured_content
     if tool == "trash_file" and data is None and not result.content:
         return {}  # The official trash tool has an empty success response.
@@ -79,7 +83,7 @@ def _object_result(result, tool: str) -> dict:
             except ValueError:
                 pass
     if not isinstance(data, dict):
-        raise DriveMCPError(f"Unexpected Google Drive MCP {tool} result")
+        raise DriveMCPError(f"Unexpected Google Drive MCP {tool} result", reason="invalid_response")
     return data
 
 
@@ -97,6 +101,7 @@ class DriveMCP:
         from fastmcp import Client
         from fastmcp.client.elicitation import ElicitResult
         from fastmcp.client.transports import StreamableHttpTransport
+        from mcp.shared.exceptions import MCPError
         from mcp.types import Implementation, InputRequiredResult
         from . import __version__
 
@@ -150,7 +155,11 @@ class DriveMCP:
             if approval_required:
                 raise DriveApprovalRequired("Google requires explicit user approval") from None
             # SDK/HTTP errors can contain private file data. Keep only the type.
-            raise DriveMCPError(f"Google Drive MCP {tool}: {type(exc).__name__}") from None
+            if isinstance(exc, MCPError) and exc.code == -32603:
+                raise DriveMCPError(f"Google Drive MCP {tool}: internal RPC error (-32603)",
+                                    reason="provider_internal_error") from None
+            raise DriveMCPError(f"Google Drive MCP {tool}: {type(exc).__name__}",
+                                reason="sdk_or_transport_error") from None
 
     def call(self, tool: str, args: dict, *, response_limit: int = _MIB) -> dict:
         if self.authorization_check is not None:
@@ -207,9 +216,9 @@ class DriveMCP:
             if size < 0:
                 raise ValueError
         except (KeyError, TypeError, ValueError):
-            raise DriveMCPError("Blob file size is required for bounded download") from None
+            raise DriveMCPError("Blob file size is required for bounded download", reason="invalid_metadata") from None
         if size > MAX_DIRECT_MCP_BYTES:
-            raise DriveDownloadTooLarge("Google Drive MCP direct download is limited to 10 MB; a validated official large-file transfer path is required")
+            raise DriveDownloadTooLarge("Google Drive MCP direct download is limited to 10 MB; a validated official large-file transfer path is required", reason="download_size_limit")
         args = {"fileId": record["id"]}
         # An SSE event can contain both the structured object and its JSON-text
         # representation. Size this transport limit from the declared blob size.
@@ -217,9 +226,9 @@ class DriveMCP:
         result = self.call("download_file_content", args, response_limit=2 * encoded_size + _MIB)
         content = result.get("content")
         if result.get("id") != record["id"] or not isinstance(content, str):
-            raise DriveMCPError("Unexpected downloaded file ID or content")
+            raise DriveMCPError("Unexpected downloaded file ID or content", reason="invalid_response")
         if len(content) != encoded_size:
-            raise DriveMCPError("Downloaded file size does not match metadata")
+            raise DriveMCPError("Downloaded file size does not match metadata", reason="download_integrity_error")
         return content
 
     def download_to(self, record: dict, destination: Path) -> str:
@@ -248,9 +257,12 @@ class DriveMCP:
 
     def read_blob(self, record: dict) -> bytes:
         content = self._download_content(record)
-        data = base64.b64decode(content, validate=True)
+        try:
+            data = base64.b64decode(content, validate=True)
+        except ValueError:
+            raise DriveMCPError("Invalid base64 in Drive download", reason="download_integrity_error") from None
         if len(data) != int(record["fileSize"]):
-            raise DriveMCPError("Decoded file size does not match metadata")
+            raise DriveMCPError("Decoded file size does not match metadata", reason="download_integrity_error")
         return data
 
     def create_text(self, parent_id: str, name: str, data: bytes, mime_type: str) -> dict:

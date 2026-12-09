@@ -7,6 +7,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from .models import model_spec
+
 
 _FILE_ID = re.compile(r"[A-Za-z0-9_-]{20,}")
 _GOOGLE_ID = re.compile(r"[a-z][a-z0-9-]{2,62}")
@@ -29,32 +31,29 @@ def normalize_language(language: str) -> str:
     return language
 
 
-def normalize_transcription_model(model: str = "", prompt: str = "") -> str:
-    from .gemini_transcribe import MODEL as GEMINI_MODEL
-    if model not in ("", "gpt-transcribe", GEMINI_MODEL):
-        raise ValueError("Select gpt-transcribe or gemini-3.5-transcribe")
-    if model == GEMINI_MODEL and prompt:
-        raise ValueError("Use keywords rather than prompt for Gemini transcription")
+def normalize_transcription_model(model: str = "", prompt: str = "", *, keywords=(), language: str = "auto") -> str:
+    spec = model_spec(model)
+    if prompt and not spec.context_prompt:
+        raise ValueError("Use literal keywords instead of a context prompt for this model")
+    if keywords and not spec.keywords:
+        raise ValueError("The selected model does not support keywords")
+    if language != "auto" and not spec.language_hint:
+        raise ValueError("The selected model does not support language hints")
     return model
 
 
 TranscriptionDetail = Literal["plain", "speakers", "words", "speakers_and_words"]
-DETAIL_CHOICES = ("plain", "speakers", "words", "speakers_and_words")
 
 
 def normalize_transcription_detail(model: str, detail: str = "plain") -> str:
-    from .gemini_transcribe import MODEL as GEMINI_MODEL
-    if detail not in DETAIL_CHOICES:
-        raise ValueError("Select plain, speakers, words, or speakers_and_words")
-    if detail != "plain" and model != GEMINI_MODEL:
-        raise ValueError("Speaker labels and word timestamps currently require explicit Gemini model selection")
+    model_spec(model).limits(detail)
     return detail
 
 
 def transcription_variant(model: str, detail: str = "plain") -> str:
-    from .gemini_transcribe import MODEL as GEMINI_MODEL
-    normalize_transcription_detail(model, detail)
-    if model != GEMINI_MODEL:
+    spec = model_spec(model)
+    spec.limits(detail)
+    if not spec.separate_output:
         return ""
     return f" ({model})" if detail == "plain" else f" ({model}, {detail})"
 
@@ -143,7 +142,7 @@ class CloudRunJobs:
         terms, context = normalize_transcription_context(keywords, prompt)
         language = normalize_language(language)
         output_format = normalize_output_format(output_format)
-        model = normalize_transcription_model(model, context)
+        model = normalize_transcription_model(model, context, keywords=terms, language=language)
         detail = normalize_transcription_detail(model, detail)
         variables = [{"name": "SCRIBEFLOW_SOURCE_FILE_ID", "value": file_id}]
         if reuse_only:
