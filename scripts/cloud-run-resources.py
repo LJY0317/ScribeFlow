@@ -167,26 +167,6 @@ def native_profile_config():
     return profiles
 
 
-def native_migration_plan():
-    """Read-only prerequisite check for an explicit incompatible upgrade."""
-    profiles = native_profile_config()
-    service, worker_region, job, image = selected_target()
-    container = service["spec"]["template"]["spec"]["containers"][0]
-    env = {v["name"]: v.get("value", "") for v in container.get("env", [])}
-    additional = len(set(env.get("SCRIBEFLOW_GOOGLE_ADDITIONAL_EMAILS", "").split()))
-    print(f"Existing allowed accounts: {1 + additional}; enrolled profile count: {len(profiles)}")
-    if len(profiles) < 1 + additional:
-        print("Existing account coverage is incomplete: large files need a separately authorized profile for each account.")
-    worker = query("run", "jobs", "describe", job, f"--region={worker_region}")
-    spec = worker["spec"]["template"]["spec"]["template"]["spec"]
-    print("Existing Worker volume count:", len(spec.get("volumes", [])))
-    rollout_plan()
-    print("Migration settings: existing /profile bucket mount, 10 GiB /scratch,")
-    print("matching native profile maps, scoped bucket objectUser and Job run.viewer.")
-    print("Preserve the existing MCP URL and OAuth seed; use the reviewed agent OAuth client.")
-    print("No service, job, IAM or credential changes made.")
-
-
 def profile_buckets(spec):
     return {v["csi"]["volumeAttributes"]["bucketName"]
             for v in spec.get("volumes", [])
@@ -506,8 +486,6 @@ if __name__ == "__main__":
         rollout_plan(sys.argv[2:])
     elif sys.argv[1:] == ["native-profile-config"]:
         native_profile_config()
-    elif sys.argv[1:] == ["native-migration-plan"]:
-        native_migration_plan()
     elif sys.argv[1:] == ["inventory"]:
         inventory()
     elif sys.argv[1:] == ["retention"]:
@@ -530,4 +508,4 @@ if __name__ == "__main__":
               verified_revision=options.verified_revision,
               keep_revisions=options.keep_revision, registry=options.registry)
     else:
-        sys.exit("Usage: cloud-run-resources.py release-gate|primary-update-gate CURRENT_IMAGE TARGET_IMAGE|strict-cutover-gate CURRENT_IMAGE TARGET_IMAGE|target|rollout-plan|rollout-check GATEWAY_REGION WORKER_REGION JOB IMAGE|native-profile-config|native-migration-plan|inventory|retention|require-idle-worker REGION JOB|disconnect-all [--apply --google-grant-revoked]|prune [--apply] [--registry] [--baseline PATH --verified-revision NAME --keep-revision NAME]")
+        sys.exit("Usage: cloud-run-resources.py release-gate|primary-update-gate CURRENT_IMAGE TARGET_IMAGE|strict-cutover-gate CURRENT_IMAGE TARGET_IMAGE|target|rollout-plan|rollout-check GATEWAY_REGION WORKER_REGION JOB IMAGE|native-profile-config|inventory|retention|require-idle-worker REGION JOB|disconnect-all [--apply --google-grant-revoked]|prune [--apply] [--registry] [--baseline PATH --verified-revision NAME --keep-revision NAME]")

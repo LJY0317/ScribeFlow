@@ -15,7 +15,7 @@ ChatGPT 원격 전사가 목표라면 **[처음부터 배포하고, 나중에 �
 
 **동작 구조:** ChatGPT·Claude·Gemini 등 Remote MCP 호스트 → Google OAuth가 적용된 Cloud Run MCP 서버 → 요청당 실행되는 Cloud Run Job → 공식 Google Drive MCP 및 gwscli로 원본·기존 전사문 확인 → 필요한 경우 선택한 음성인식 모델 → 공식 Drive MCP로 TXT 또는 Markdown 저장·갱신. 서버는 유휴 상태에서 0개 인스턴스로 축소됩니다. 로컬 CLI의 Drive 전사도 같은 파일 ID 기반 처리 코드와 모델 갱신 정책을 사용합니다.
 
-이전 REST 기반 릴리스(0.7.1)의 실제 검증: 개인 Drive와 공유받은 Drive 폴더에서 각각 기존 TXT를 휴지통으로 옮긴 뒤, **원본 M4A만 남긴 상태로 새 TXT를 생성**했습니다(2026-11-13). 별도 설치한 컴퓨터·모바일의 ChatGPT 연결 자동 승계 여부는 환경별로 확인해야 합니다.
+원격 서비스의 OAuth 연결과 전사 이력 조회를 실제 ChatGPT 호스트에서 검증했습니다. 다른 호스트나 모바일 앱에서 연결이 자동 승계되는지는 환경별로 확인해야 합니다.
 
 ## 로컬 CLI 설치 (선택)
 
@@ -95,9 +95,9 @@ scribeflow transcribe '파일_ID' --json
 scribeflow transcribe '파일_ID' --format md --output '전사문.md'
 ```
 
-파일은 Drive URL 또는 ID, 폴더는 URL·ID 또는 root로 지정합니다. 이전 gdrive: 경로와 rclone 인증은 지원하지 않습니다. 결과에는 실제 Drive 파일 ID·URL이 포함되며, paths는 예상 출력 파일명을 표시합니다.
+파일은 Drive URL 또는 ID, 폴더는 URL·ID 또는 root로 지정합니다. 결과에는 실제 Drive 파일 ID·URL이 포함되며, paths는 예상 출력 파일명을 표시합니다.
 
-**전환 검증 상태:** 로컬 공통 코드와 독립적인 Cloud Run 시험 Job에서 공식 CLI로 68,470,744바이트 음성 다운로드에 성공했습니다. 원격 Worker 후보는 동일한 전송 코드와 계정별 네이티브 CLI 프로필을 사용하며, Firestore 예약으로 같은 프로필 사용을 직렬화합니다. 미등록 계정은 10 MB 이하의 공식 MCP 다운로드만 가능하므로 기존 다중 계정 설정을 전환하기 전에 필요한 프로필을 등록해야 합니다. Google 토큰을 CLI 인수로 넘기지 않습니다. Cloud Run 임시 디스크에서 768 MiB 합성 데이터의 무결성과 정리를 검증했으며, 원본 상한은 실제 디스크 공간으로 결정합니다. 독립적인 원격 Worker에서 실제 MCP 계정 일치, 68,470,744바이트 녹음의 전사와 TXT 저장까지 검증했습니다. 상태 조회 중 인증 재시도 오류는 남아 있으며, 운영 호스트의 인증 유지, 승인 복구, 연결 해제와 운영 전환은 추가 검증이 필요합니다. 원격 후보는 그때까지 비활성이고 기존 운영 배포는 그대로 유지합니다. [원격 전송 구성 및 검증 절차](docs/cloud-run.md#원격-대용량-전송-후보-운영-미활성)
+**원격 전송 검증:** 공식 Workspace CLI로 68,470,744바이트 음성의 다운로드, GPT 전사 및 TXT 저장, 이후 기존 전사문 재사용을 실환경에서 검증했습니다. 현재 운영 구조는 계정별 네이티브 CLI 프로필, Firestore 예약, Cloud Run 임시 디스크를 사용합니다. 연결된 Google 계정과 프로필이 일치하는 경우에만 다운로드하고, 원본 용량은 디스크 여유 공간에 따라 판단합니다. 미등록 계정의 10 MB 초과 다운로드는 프로필을 등록하기 전까지 거부합니다. 최신 연결별 Worker 검증과 실제 승인 복구, 운영 복원은 추가 확인이 필요합니다. [원격 대용량 전송 구성](docs/cloud-run.md#원격-대용량-전송)
 
 ### 기존 전사문과 모델 갱신 정책 (CLI·MCP 공통)
 
@@ -117,7 +117,7 @@ scan은 파일 목록과 같은 폴더의 동명 TXT·MD를 비교합니다. 공
 - **모델 선택:** `transcribe_audio(file_id="...", model="gemini-3.5-transcribe")`는 Google의 전사 전용 모델을 선택하고, `녹음 (gemini-3.5-transcribe).txt`처럼 원래 전사문과 별도 파일을 만듭니다. 같은 모델의 원본 해시가 일치하는 TXT·MD는 재사용합니다. 기본 OpenAI 동작은 유지합니다. Gemini는 원문 중심 VERBATIM, 언어 힌트·키워드를 지원하며 자유 형식 `prompt`는 지원하지 않습니다. 일반 Gemini 전사는 실제 26분·38MB 단일 요청 성공을 근거로 최대 25분·38MB부터 시작합니다. 화자·단어 시간 정보는 최대 125초·25MB를 유지합니다. 이는 ScribeFlow의 상한이며 공급자의 보장 한도가 아닙니다. [Google API 권한 설정](docs/cloud-run.md#gemini-전사-모델-선택)이 필요합니다.
 - **공통 선택 옵션:** 두 모델 모두 `language`(기본 자동 감지), `keywords`(기본 없음), `prompt`(기본 없음, GPT 전용), `output_format`(기본 TXT)을 같은 MCP 도구로 받습니다. 에이전트는 알려진 녹음 맥락에 도움이 되는 힌트만 스스로 선택합니다. Gemini에는 맥락 대신 실제 발화할 법한 전문용어를 전달합니다. 필요할 때만 Gemini를 명시 선택하고 `detail="speakers"`, `"words"`, `"speakers_and_words"`를 지정합니다. 기본 `plain`은 기존 동작 그대로입니다. 화자/단어 타이밍은 실험적이며 화자 번호와 단어 시각은 각 구간 기준입니다. 세부 옵션이 다른 결과는 별도 이름으로 보존합니다. 요청된 세부 정보가 누락되면 성공으로 처리하지 않으며 임의 재시도하지 않습니다. CLI에서도 `--model`과 `--detail`을 선택할 수 있습니다. 일반 전사에는 VERBATIM을 유지합니다.
 - `transcribe_audio`는 새 녹음을 전사합니다. 기본 `output_format="txt"`이며, `output_format="md"`를 선택하면 Markdown으로 저장합니다. 같은 파일의 실행 중 작업은 재사용합니다. 완료 후 새로운 요청은 현재 Drive 상태와 Worker 모델을 다시 확인합니다. 원본 SHA-256이 일치하는 기존 TXT·MD는 위 모델 갱신 정책에 따라 재사용하거나 기존 ID에 갱신합니다. 실패한 작업 등을 다시 시도할 때 `retry=True`를 사용할 수 있습니다.
-- `transcribe_audio(file_id="...", reuse_only=True)`는 원본을 읽어 SHA-256이 확인되는 기존 전사문만 반환합니다. 이전 모델의 자동 업그레이드도 하지 않고, 재사용 가능한 결과가 없으면 `reuse_not_found`로 완료합니다. 새 음성 전사 API 요청과 Drive 쓰기는 발생하지 않습니다. Cloud Run 실행·Firestore 조회·Drive 읽기 등의 사용량은 발생할 수 있습니다. 이미 진행 중인 작업이 있으면 새 작업을 시작하지 않습니다. 완료 영수증의 `reuse_only` 값으로 실제 재사용 전용 실행을 구분합니다.
+- `transcribe_audio(file_id="...", reuse_only=True)`는 원본을 읽어 SHA-256이 확인되는 기존 전사문만 반환합니다. 기본값은 `False`이며 일반 전사·모델 갱신 정책에는 영향이 없습니다. `True`를 명시하면 이전 모델의 자동 업그레이드도 하지 않고, 재사용 가능한 결과가 없으면 `reuse_not_found`로 완료합니다. 새 음성 전사 API 요청과 Drive 쓰기는 발생하지 않습니다. Cloud Run 실행·Firestore 조회·Drive 읽기 등의 사용량은 발생할 수 있습니다. 이미 진행 중인 작업이 있으면 새 작업을 시작하지 않습니다. 완료 영수증의 `reuse_only` 값으로 실제 재사용 전용 실행을 구분합니다.
 - `retranscribe_audio`는 선택한 녹음을 현재 설정 모델로 다시 전사하고, 원본 SHA-256이 일치하는 기존 TXT 또는 선택한 Markdown(`output_format="md"`)의 내용만 갱신합니다. 같은 Drive 파일 ID와 링크가 유지됩니다. 새 전사에 선택한 공급자의 API 사용료가 발생합니다.
 - 기존 TXT를 다른 Google Drive 폴더로 이동한 경우에는 `retranscribe_audio(file_id="원본_음성_ID", transcript_file_id="기존_TXT_ID")`로 **기존 TXT 파일을 직접 지정**할 수 있습니다. 원본 SHA-256과 기존 TXT 말꼬리의 SHA-256이 일치해야 하며, 일치하지 않으면 전사 API를 호출하지 않습니다. 갱신 후 TXT의 파일 ID와 현재 폴더는 그대로 유지됩니다. `transcript_file_id`를 생략하면 원본 폴더를 먼저 확인합니다.
 - 원본 폴더에 선택한 형식의 동명 전사문이 없으면 Drive에서 동일 파일명과 원본 SHA-256이 일치하는 후보 한 개만 갱신합니다. 여러 후보 또는 다른 이름의 전사문은 파일 ID로 직접 지정하세요. CLI에서도 `--replace-existing --transcript-file-id ID --format md` (TXT는 `--format txt`)로 기존 파일을 지정할 수 있습니다.
