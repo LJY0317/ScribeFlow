@@ -277,7 +277,7 @@ class DeduplicatingCloudRunJobs:
         self, key: str, claim: dict, file_id: str,
         keywords: tuple[str, ...], prompt: str, language: str, replace_existing: bool,
         drive_envelope: str, transcript_file_id: str = "", output_format: str = "txt",
-        model: str = "", detail: str = "plain",
+        model: str = "", detail: str = "plain", reuse_only: bool = False,
     ) -> dict:
         # If Cloud Run accepted this request but its response was lost, the
         # claim stays pending. This is intentionally not auto-retried.
@@ -286,6 +286,7 @@ class DeduplicatingCloudRunJobs:
             replace_existing=replace_existing,
             **({"model": model} if model else {}),
             **({"detail": detail} if detail != "plain" else {}),
+            **({"reuse_only": True} if reuse_only else {}),
             **({"output_format": output_format} if output_format != "txt" else {}),
             **({"transcript_file_id": transcript_file_id} if transcript_file_id else {}),
             drive_envelope=drive_envelope, owner=claim["fields"]["owner"]["stringValue"],
@@ -303,7 +304,7 @@ class DeduplicatingCloudRunJobs:
         self, file_id: str, keywords: list[str] | tuple[str, ...] | None = None,
         prompt: str = "", retry: bool = False, language: str = "auto",
         *, owner: str, drive_envelope: str, replace_existing: bool = False,
-        transcript_file_id: str = "", output_format: str = "txt", model: str = "", detail: str = "plain",
+        transcript_file_id: str = "", output_format: str = "txt", model: str = "", detail: str = "plain", reuse_only: bool = False,
     ) -> dict:
         if not isinstance(file_id, str) or not _FILE_ID.fullmatch(file_id):
             raise ValueError("A valid Google Drive file ID is required")
@@ -316,10 +317,12 @@ class DeduplicatingCloudRunJobs:
         detail = normalize_transcription_detail(model, detail)
         if not isinstance(retry, bool):
             raise ValueError("retry must be a boolean")
+        if type(reuse_only) is not bool or (reuse_only and (replace_existing or transcript_file_id)):
+            raise ValueError("Reuse-only requests cannot replace transcripts")
         def submit(claim: dict) -> dict:
             return self._submit(
                 key, claim, file_id, normalized, prompt, language, replace_existing, drive_envelope,
-                transcript_file_id, output_format, model, detail,
+                transcript_file_id, output_format, model, detail, reuse_only,
             )
 
         key = hashlib.sha256(file_id.encode("utf-8")).hexdigest()

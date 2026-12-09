@@ -79,6 +79,24 @@ class DriveTranscriptionTests(unittest.TestCase):
     def run_drive(self, **kwargs):
         return transcribe_drive(self.credential, self.audio_id, self.root, **kwargs)
 
+    def test_reuse_only_never_infers_or_writes_when_missing_or_upgrade_available(self):
+        from unittest.mock import Mock
+        marker, publish = Mock(), Mock()
+        self.assertEqual(self.run_drive(reuse_only=True, before_inference=marker,
+                                        publish_callback=publish)["status"], "reuse_not_found")
+        self.existing_model("whisper-1", name="sample.md")
+        result = self.run_drive(reuse_only=True, before_inference=marker, publish_callback=publish)
+        self.assertEqual(result["status"], "skipped_existing")
+        self.assertEqual(result["transcript_file_id"], self.text_id)
+        self.assertEqual(result["output_format"], "md")
+        self.transcribe.assert_not_called()
+        self.update_transcript.assert_not_called()
+        self.create_transcript.assert_not_called()
+        marker.assert_not_called()
+        publish.assert_not_called()
+        with self.assertRaises(ValueError):
+            self.run_drive(reuse_only=True, replace_existing=True)
+
     def test_revoked_before_inference_never_submits_or_publishes(self):
         from unittest.mock import Mock
         from scribeflow.cloud_grant import ConnectionRevoked

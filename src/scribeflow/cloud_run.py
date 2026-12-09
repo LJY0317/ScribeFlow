@@ -131,19 +131,23 @@ class CloudRunJobs:
         self, file_id: str, keywords: list[str] | tuple[str, ...] | None = None,
         prompt: str = "", language: str = "auto", *, owner: str, drive_envelope: str,
         replace_existing: bool = False, transcript_file_id: str = "",
-        output_format: str = "txt", model: str = "", detail: str = "plain",
+        output_format: str = "txt", model: str = "", detail: str = "plain", reuse_only: bool = False,
     ) -> dict:
         """Queue one job with optional vocabulary/context; no audio in gateway."""
         if not _FILE_ID.fullmatch(file_id):
             raise ValueError("A valid Google Drive file ID is required")
         if not owner or not drive_envelope:
             raise ValueError("A connected Google account is required")
+        if type(reuse_only) is not bool or (reuse_only and (replace_existing or transcript_file_id)):
+            raise ValueError("Reuse-only requests cannot replace transcripts")
         terms, context = normalize_transcription_context(keywords, prompt)
         language = normalize_language(language)
         output_format = normalize_output_format(output_format)
         model = normalize_transcription_model(model, context)
         detail = normalize_transcription_detail(model, detail)
         variables = [{"name": "SCRIBEFLOW_SOURCE_FILE_ID", "value": file_id}]
+        if reuse_only:
+            variables.append({"name": "SCRIBEFLOW_REUSE_ONLY", "value": "true"})
         if model:
             variables.append({"name": "SCRIBEFLOW_REQUEST_MODEL", "value": model})
         if detail != "plain":

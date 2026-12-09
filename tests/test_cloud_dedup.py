@@ -106,6 +106,15 @@ class DeduplicationTests(unittest.TestCase):
         self.assertEqual(self.start(FILE_ID)["status"], "submitted")
         self.assertEqual(self.backend.start.call_count, 2)
 
+    def test_reuse_only_respects_same_source_claim_and_never_starts_replacement(self):
+        with self.assertRaises(ValueError):
+            self.start(FILE_ID, reuse_only=True, replace_existing=True)
+        self.backend.start.assert_not_called()
+        self.assertEqual(self.start(FILE_ID, reuse_only=True)["status"], "submitted")
+        self.assertTrue(self.backend.start.call_args.kwargs["reuse_only"])
+        self.assertEqual(self.start(FILE_ID)["status"], "already_running")
+        self.backend.start.assert_called_once()
+
     def test_second_submission_returns_same_running_operation(self):
         self.assertEqual(self.start(FILE_ID)["status"], "submitted")
         repeated = self.start(FILE_ID, keywords=["보험"])

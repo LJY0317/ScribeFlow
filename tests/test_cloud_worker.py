@@ -109,6 +109,24 @@ class CloudWorkerTests(unittest.TestCase):
             checkpoint.return_value.assert_called_once_with()
             self.assertIs(transcribe.call_args.kwargs["authorization_check"], checkpoint.return_value)
 
+    def test_reuse_only_without_provider_key_uses_bound_workflow_and_records_mode(self):
+        from scribeflow.cloud_worker import _result_summary
+        env = {**self.env, "SCRIBEFLOW_REUSE_ONLY":"true"}
+        env.pop("OPENAI_API_KEY")
+        result = {"ok": True, "status": "reuse_not_found", "output_format": "txt"}
+        with patch.dict(os.environ, env, clear=True), \
+             patch("scribeflow.cloud_worker.DriveCredential.open", return_value=object()), \
+             patch("scribeflow.cloud_worker._job_authorization", return_value=nullcontext(Mock())), \
+             patch("scribeflow.cloud_worker.transcribe_drive", return_value=result) as transcribe:
+            self.assertEqual(run_job(), result)
+            self.assertTrue(transcribe.call_args.kwargs["reuse_only"])
+            self.assertTrue(_result_summary(result)["reuse_only"])
+            transcribe.reset_mock()
+            for overrides in ({"SCRIBEFLOW_REUSE_ONLY":"invalid"},{"SCRIBEFLOW_REPLACE_EXISTING":"true"}):
+                with patch.dict(os.environ, overrides), self.assertRaises(ValueError):
+                    run_job()
+            transcribe.assert_not_called()
+
     def test_old_envelope_is_rejected_before_any_drive_or_inference(self):
         import json
         from cryptography.fernet import Fernet

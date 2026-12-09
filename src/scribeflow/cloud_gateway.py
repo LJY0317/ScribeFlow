@@ -307,9 +307,11 @@ def create_server():
                 "source_file_id": file_id or None, "source_sha256_filter": source_sha256 or None,
                 "legacy_id_lookup_limited": bool(file_id and not source_sha256)}
 
-    async def start(file_id, keywords, prompt, retry, language, *, replace_existing=False, transcript_file_id="", output_format="txt", model="", detail="plain"):
+    async def start(file_id, keywords, prompt, retry, language, *, replace_existing=False, transcript_file_id="", output_format="txt", model="", detail="plain", reuse_only=False):
         token = _require_owner(emails)
         options = {}
+        if reuse_only:
+            options["reuse_only"] = True
         model = normalize_transcription_model(model, prompt.strip())
         detail = normalize_transcription_detail(model, detail)
         if model:
@@ -357,6 +359,7 @@ def create_server():
             "If no adjacent match exists, search current Drive access by expected names and indexed source SHA-256; "
             "reuse compatible moved results without editing them. Search indexing can omit renamed files. "
             "Concurrent requests for the same audio reuse the active job; later requests recheck current Drive/model state. "
+            "Set reuse_only=True to verify and reuse an existing matching transcript without speech inference or Drive writes; returns reuse_not_found if none is reusable. Cloud Run and Drive resource usage may still occur. "
             "Explicit retry=True is required to repeat a failed job or stale submission. "
             "If the result requires publication recovery, do not submit another transcription; use publish_transcription. "
             "Do not retranscribe solely to convert an existing transcript to another format."
@@ -366,9 +369,9 @@ def create_server():
     async def transcribe_audio(
         file_id: str, keywords: Keywords = None, prompt: ContextHint = "",
         retry: bool = False, language: LanguageHint = "auto", output_format: OutputChoice = "txt",
-        model: ModelChoice = "", detail: DetailChoice = "plain",
+        model: ModelChoice = "", detail: DetailChoice = "plain", reuse_only: bool = False,
     ) -> dict:
-        return await start(file_id, keywords, prompt, retry, language, output_format=output_format, model=model, detail=detail)
+        return await start(file_id, keywords, prompt, retry, language, output_format=output_format, model=model, detail=detail, reuse_only=reuse_only)
 
     @server.tool(
         description=(

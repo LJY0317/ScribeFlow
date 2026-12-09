@@ -55,6 +55,16 @@ class CloudRunTests(unittest.TestCase):
                 self.start("testfile_" + "a" * 22, **options)
         self.session.request.assert_not_called()
 
+    def test_reuse_only_job_cannot_request_replacement(self):
+        self.session.request.return_value = self._response({"name": self.prefix + "abcdef"})
+        self.start("testfile_" + "a" * 22, reuse_only=True)
+        env = self.session.request.call_args.kwargs["json"]["overrides"]["containerOverrides"][0]["env"]
+        self.assertIn({"name":"SCRIBEFLOW_REUSE_ONLY","value":"true"}, env)
+        self.session.request.reset_mock()
+        with self.assertRaises(ValueError):
+            self.start("testfile_" + "a" * 22, reuse_only=True, replace_existing=True)
+        self.session.request.assert_not_called()
+
     def test_markdown_format_is_forwarded_without_changing_txt_default(self):
         self.session.request.return_value = self._response({
             "name": self.prefix + "abcdef"

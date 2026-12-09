@@ -261,13 +261,14 @@ class CloudGatewayTests(unittest.TestCase):
                          }) as check_file, \
                          patch("scribeflow.cloud_gateway.DeduplicatingCloudRunJobs.start",
                                return_value=submitted) as launch:
-                        result = await client.call_tool("transcribe_audio", {"file_id": file_id})
+                        result = await client.call_tool("transcribe_audio", {"file_id": file_id, "reuse_only": True})
                         self.assertEqual(result.structured_content, submitted)
                         check_file.assert_called_once()
                         self.assertEqual(check_file.call_args.args[0].access_token, grant.token)
                         self.assertEqual(check_file.call_args.kwargs, {"max_audio_bytes": None} if index < 2 else {})
                         launch.assert_called_once()
                         self.assertEqual(launch.call_args.kwargs["owner"], subject)
+                        self.assertTrue(launch.call_args.kwargs["reuse_only"])
                         envelope = launch.call_args.kwargs["drive_envelope"]
                         opened = DriveCredential.open(envelope, file_id)
                         self.assertEqual(opened.access_token, grant.token)

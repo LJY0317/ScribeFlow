@@ -167,9 +167,11 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
                      output_format: str = "txt", replace_existing: bool = False,
                      transcript_file_id: str = "", output_name: str | None = None,
                      elicitation_handler=None, binary_transfer=None, publish_callback=None,
-                     before_inference=None, authorization_check=None, model: str | None = None, detail: str = "plain", **hints) -> dict:
+                     before_inference=None, authorization_check=None, model: str | None = None, detail: str = "plain", reuse_only: bool = False, **hints) -> dict:
     """One official Google MCP workflow for local and remote transcription."""
     output_format = normalize_output_format(output_format)
+    if type(reuse_only) is not bool or (reuse_only and (replace_existing or transcript_file_id)):
+        raise ValueError("Reuse-only requests cannot replace transcripts")
     drive = DriveMCP(credential, elicitation_handler=elicitation_handler, binary_transfer=binary_transfer,
                      **({"authorization_check": authorization_check} if authorization_check is not None else {}))
     source = drive.metadata(file_id)
@@ -240,7 +242,7 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
             if match:
                 record, data = match
                 previous_model = (transcript_model(data.decode("utf-8-sig")) or {}).get("model_id")
-                if reusable or not _editable(record):
+                if reusable or reuse_only or not _editable(record):
                     return {**_output(record, "skipped_existing", previous_model),
                             "source_parent_id": source.get("parentId")}
                 selected, old_data = match
@@ -268,6 +270,9 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
                     record, data = moved_match
                     return {**_output(record, "skipped_existing", (transcript_model(data.decode("utf-8-sig")) or {}).get("model_id")),
                             "source_parent_id": source.get("parentId")}
+
+    if reuse_only:
+        return {"ok": True, "status": "reuse_not_found", "output_format": output_format}
 
     parent_id = source.get("parentId")
     if selected:

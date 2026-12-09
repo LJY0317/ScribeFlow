@@ -47,13 +47,17 @@ def run_job() -> dict:
     language = normalize_language(os.environ.get("SCRIBEFLOW_LANGUAGE", "auto"))
     replace_existing = os.environ.get("SCRIBEFLOW_REPLACE_EXISTING") == "true"
     transcript_file_id = os.environ.get("SCRIBEFLOW_TRANSCRIPT_FILE_ID", "").strip()
+    reuse_mode = os.environ.get("SCRIBEFLOW_REUSE_ONLY", "false")
+    if reuse_mode not in ("true", "false") or (reuse_mode == "true" and (replace_existing or transcript_file_id)):
+        raise ValueError("Invalid reuse-only request")
+    reuse_only = reuse_mode == "true"
     output_format = normalize_output_format(os.environ.get("SCRIBEFLOW_OUTPUT_FORMAT", "txt"))
 
     if not re.fullmatch(r"[A-Za-z0-9_-]{20,}", file_id):
         raise ValueError("SCRIBEFLOW_SOURCE_FILE_ID must be a Google Drive file ID")
     model = normalize_transcription_model(os.environ.get("SCRIBEFLOW_REQUEST_MODEL", ""), prompt)
     detail = normalize_transcription_detail(model or configured_model(), os.environ.get("SCRIBEFLOW_REQUEST_DETAIL", "plain"))
-    if model_provider(model or configured_model()) == "OpenAI" and not os.environ.get("OPENAI_API_KEY"):
+    if not reuse_only and model_provider(model or configured_model()) == "OpenAI" and not os.environ.get("OPENAI_API_KEY"):
         raise ValueError("OPENAI_API_KEY is not configured")
     if not envelope or not os.environ.get("SCRIBEFLOW_REQUEST_OWNER"):
         raise ValueError("A connected Google account is required for a transcription job")
@@ -76,6 +80,7 @@ def run_job() -> dict:
                 output_format=output_format,
                 **({"model": model} if model else {}),
                 **({"detail": detail} if detail != "plain" else {}), **publication,
+                **({"reuse_only": True} if reuse_only else {}),
             )
         finally:
             if previous_cache is None:
@@ -87,6 +92,8 @@ def run_job() -> dict:
 def _result_summary(result: dict) -> dict:
     summary = {"result": result.get("status") or "unknown",
                "output_format": result.get("output_format") or os.environ.get("SCRIBEFLOW_OUTPUT_FORMAT", "txt")}
+    if os.environ.get("SCRIBEFLOW_REUSE_ONLY") == "true":
+        summary["reuse_only"] = True
     for field in ("model", "previous_model", "error_code"):
         if result.get(field):
             summary[field] = result[field]
