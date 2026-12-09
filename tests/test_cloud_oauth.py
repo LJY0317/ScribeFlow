@@ -89,12 +89,11 @@ class LocalOAuthTests(unittest.IsolatedAsyncioTestCase):
         _, raw = self.db.docs[(collection, key)]
         return raw
 
-    def provider(self, store, *, revocation_enabled=True):
+    def provider(self, store):
         encrypted = FernetEncryptionWrapper(key_value=PrefixKeysWrapper(store, self.namespace),
                                             fernet=Fernet(self.encryption))
         return LocalRevocationGoogleProvider(
             grant_store=store, namespace=self.namespace, client_id="fake-google-client",
-            revocation_enabled=revocation_enabled,
             client_secret="synthetic-only", base_url="https://example.test",
             required_scopes=["openid"], valid_scopes=["openid"],
             jwt_signing_key=b"x" * 32, client_storage=encrypted,
@@ -151,30 +150,6 @@ class LocalOAuthTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(GrantRevoked):
             await self.other_store.put_many([key], [{"encrypted": "stale batch"}], collection=UPSTREAM_COLLECTION, ttl=60)
         self.assertEqual(await self.store.get("unrelated", collection=UPSTREAM_COLLECTION), {"encrypted": "another grant"})
-
-    async def test_guard_only_rollback_enforces_denial_without_creating_new_revocations(self):
-        upstream, access, refresh = await self.seed("guard-only", "host-a")
-        guard = self.provider(self.other_store, revocation_enabled=False)
-        routes = guard.get_routes("/mcp")
-        self.assertFalse(any(r.path == "/revoke" for r in routes))
-        self.assertFalse(guard.revocation_options.enabled)
-        with self.assertRaises(PermissionError):
-            await guard.revoke_token(refresh)
-
-        @asynccontextmanager
-        async def reject():
-            yield SimpleNamespace(refresh_token=AsyncMock(side_effect=OAuthError(error="invalid_grant")))
-
-        with patch.object(guard, "_upstream_oauth_client", reject):
-            with self.assertRaises(TokenError):
-                await guard.exchange_refresh_token(self.client("host-a"), refresh, ["openid"])
-            with self.assertRaises(OAuthError):
-                await guard._try_transparent_refresh(upstream)
-        self.assertIsNotNone(await guard._upstream_token_store.get(key=upstream.upstream_token_id))
-        await self.auth.revoke_token(refresh)
-        with patch.object(guard._token_validator, "verify_token", side_effect=AssertionError("revoked grant used")):
-            self.assertIsNone(await guard.load_access_token(access))
-        self.assertIsNone(await guard.load_refresh_token(self.client("host-a"), refresh.token))
 
     async def test_legacy_write_after_revocation_is_denied_and_erased_again(self):
         key = self.auth._grant_key("old-writer")

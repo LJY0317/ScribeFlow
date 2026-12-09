@@ -15,7 +15,8 @@ import unittest
 import wave
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from contextlib import nullcontext
+from unittest.mock import Mock, patch
 
 from scribeflow.pipeline import transcribe
 from scribeflow.provenance import source_fingerprint
@@ -278,6 +279,7 @@ class DriveByteLimitContractTests(unittest.TestCase):
                        "SCRIBEFLOW_GWSCLI_PROFILES": '{"synthetic-owner":"native-profile"}'}
                 credential = DriveCredential("synthetic", 0)
                 with patch.dict(os.environ, env, clear=True), \
+                     patch("scribeflow.cloud_worker._job_authorization", return_value=nullcontext(Mock())), \
                      patch("scribeflow.cloud_worker.DriveCredential.open", return_value=credential), \
                      patch("scribeflow.cloud_worker.CloudWorkspaceTransfer", return_value=drive), \
                      patch.object(DriveMCP, "call", autospec=True, side_effect=drive.call), \

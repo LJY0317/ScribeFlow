@@ -5,13 +5,18 @@ set -euo pipefail
 : "${GCP_PROJECT:?Set GCP_PROJECT to the existing Cloud project ID}"
 dry_run=false
 primary_update=false
+strict_cutover=false
 for arg in "$@"; do
   case "$arg" in
     --dry-run) dry_run=true ;;
     --primary-update) primary_update=true ;;
-    *) echo "Usage: $0 [--dry-run] [--primary-update]" >&2; exit 2 ;;
+    --strict-cutover) strict_cutover=true ;;
+    *) echo "Usage: $0 [--dry-run] [--primary-update|--strict-cutover]" >&2; exit 2 ;;
   esac
 done
+if "$primary_update" && "$strict_cutover"; then
+  echo "Choose exactly one update mode." >&2; exit 2
+fi
 
 IMAGE="${SCRIBEFLOW_IMAGE:-ghcr.io/ljy0317/scribeflow:sha-$(git rev-parse HEAD)}"
 service=scribeflow-mcp
@@ -31,16 +36,22 @@ if "$dry_run"; then
   exit 0
 fi
 
-if "$primary_update"; then
+if "$strict_cutover"; then
+  python3 "$(dirname "$0")/cloud-run-resources.py" strict-cutover-gate "$gateway_image" "$IMAGE"
+  echo "One-way cutover: avoid new transcription requests until both images are updated."
+elif "$primary_update"; then
   python3 "$(dirname "$0")/cloud-run-resources.py" primary-update-gate "$gateway_image" "$IMAGE"
 else
   python3 "$(dirname "$0")/cloud-run-resources.py" release-gate
 fi
 python3 "$(dirname "$0")/cloud-run-resources.py" rollout-check "$gateway_region" "$worker_region" "$job" "$gateway_image"
-# These are sequential image-only updates, not an atomic migration of
-# incompatible OAuth/Worker protocols. Do not submit new jobs during update.
+# These are sequential image-only updates. The strict cutover is permitted only
+# when the new Worker rejects old requests before inference. Never auto-rollback.
 gcloud run jobs update "$job" --image "$IMAGE" \
   --project="$GCP_PROJECT" --region="$worker_region"
+if "$strict_cutover"; then
+  python3 "$(dirname "$0")/cloud-run-resources.py" require-idle-worker "$worker_region" "$job"
+fi
 gcloud run services update "$service" --image "$IMAGE" \
   --project="$GCP_PROJECT" --region="$gateway_region"
 echo "Image update complete. Existing settings and Secret Manager references retained."

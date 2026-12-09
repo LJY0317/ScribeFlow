@@ -183,14 +183,13 @@ class _LocalRevocationProvider(RevocationProvider):
 class LocalRevocationGoogleProvider(GoogleProvider):
     """Revoke only the selected downstream authorization, not other hosts."""
 
-    def __init__(self, *, grant_store, namespace, revocation_enabled=False, **kwargs):
+    def __init__(self, *, grant_store, namespace, **kwargs):
         super().__init__(**kwargs)
         self._grant_store = grant_store
         self._grant_namespace = namespace
-        self._revocation_enabled = revocation_enabled
         # The Google provider leaves the upstream revocation endpoint unset.
         # Enable the standard *local* endpoint without configuring that URL.
-        self.revocation_options = RevocationOptions(enabled=revocation_enabled)
+        self.revocation_options = RevocationOptions(enabled=True)
 
     def _grant_key(self, upstream_id):
         return prefix_key(upstream_id, self._grant_namespace)
@@ -213,8 +212,6 @@ class LocalRevocationGoogleProvider(GoogleProvider):
         await self._jti_mapping_store.delete(key=payload["jti"])
 
     async def revoke_token(self, token):
-        if not self._revocation_enabled:
-            raise PermissionError("Connection revocation is not enabled")
         use = "refresh" if isinstance(token, RefreshToken) else "access"
         ref = await self._connection_ref(token.token, use, token.client_id)
         if ref is None:
@@ -258,7 +255,7 @@ class LocalRevocationGoogleProvider(GoogleProvider):
         except TokenError as exc:
             # The SDK wraps an explicit upstream OAuth invalid_grant in
             # TokenError. Other local errors or transient failures are not proof.
-            if self._revocation_enabled and isinstance(exc.__cause__, OAuthError) and exc.__cause__.error == "invalid_grant":
+            if isinstance(exc.__cause__, OAuthError) and exc.__cause__.error == "invalid_grant":
                 if await self._grant_store.revoke_grant(key, expected_version=version):
                     await self._forget_presented_token(refresh_token, payload)
             raise
@@ -281,7 +278,7 @@ class LocalRevocationGoogleProvider(GoogleProvider):
         try:
             return await super()._try_transparent_refresh(upstream_token_set)
         except OAuthError as exc:
-            if self._revocation_enabled and exc.error == "invalid_grant":
+            if exc.error == "invalid_grant":
                 await self._grant_store.revoke_grant(key, expected_version=version)
             raise
 
@@ -319,11 +316,6 @@ class LocalRevocationGoogleProvider(GoogleProvider):
 
     def get_routes(self, mcp_path=None):
         routes = super().get_routes(mcp_path)
-        # Guard-only revisions must still read and enforce existing markers,
-        # but advertise no revocation endpoint and create no new markers from
-        # Google refresh failures until the separately reviewed activation.
-        if not self._revocation_enabled:
-            return routes
         local_revoke = Route("/revoke", methods=["POST", "OPTIONS"], endpoint=CORSMiddleware(
             RequestBodyLimitMiddleware(request_response(self._handle_local_revocation), DEFAULT_MAX_REQUEST_BODY_SIZE),
             allow_origins=["*"], allow_methods=["POST", "OPTIONS"], allow_headers=[MCP_PROTOCOL_VERSION_HEADER]))

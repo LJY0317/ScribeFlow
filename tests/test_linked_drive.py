@@ -4,7 +4,8 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from contextlib import nullcontext
+from unittest.mock import Mock, patch
 
 from cryptography.fernet import Fernet
 
@@ -81,7 +82,7 @@ class LinkedDriveTests(unittest.TestCase):
             "SCRIBEFLOW_DRIVE_JOB_KEY": key,
             "SCRIBEFLOW_SOURCE_FILE_ID": FILE_ID,
         }, clear=True):
-            credential = DriveCredential("google-b", int(time.time()) + 3600)
+            credential = DriveCredential("google-b", int(time.time()) + 3600, "sf-oauth-v2-" + "a" * 64 + "__" + "b" * 43, "google-b")
             os.environ["SCRIBEFLOW_REQUEST_OWNER"] = "google-b"
             os.environ["SCRIBEFLOW_LINKED_DRIVE_ENVELOPE"] = envelope = credential.seal(FILE_ID)
             self.assertNotIn("google-b", envelope)
@@ -96,7 +97,7 @@ class LinkedDriveTests(unittest.TestCase):
                 self.assertEqual(file_id, FILE_ID)
                 return {"ok": True, "private": private}
 
-            with patch("scribeflow.cloud_worker.transcribe_drive", side_effect=inspect_config):
+            with patch("scribeflow.cloud_worker._job_authorization", return_value=nullcontext(Mock())), patch("scribeflow.cloud_worker.transcribe_drive", side_effect=inspect_config):
                 result = run_job()
             self.assertTrue(result["ok"])
             self.assertFalse(result["private"].exists())

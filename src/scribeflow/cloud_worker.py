@@ -6,7 +6,6 @@ import json
 import os
 import re
 import sys
-import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -20,37 +19,13 @@ from .linked_drive import DriveCredential
 from .pipeline import NoSpeechDetectedError
 from .engine import configured_model, model_provider
 from .gemini_transcribe import GeminiTranscriptionError
-from .cloud_grant import GrantCheckpoint, ConnectionRevoked, ConnectionCheckFailed
+from .cloud_grant import GrantCheckpoint, ConnectionRevoked, ConnectionCheckFailed, valid_grant_key
 
 
 @contextmanager
 def _job_authorization(credential, owner):
-    # Strict by default. Only the operator-controlled, temporary migration
-    # setting permits old envelopes; bound envelopes are checked in both modes.
-    mode = os.environ.get("SCRIBEFLOW_JOB_GRANT_MODE", "required")
-    if mode not in {"required", "transition"}:
-        raise ConnectionCheckFailed("Invalid job authorization mode")
     key = getattr(credential, "connection_grant", "")
-    if key == "":
-        if not os.environ.get("CLOUD_RUN_JOB"):
-            yield None
-            return
-        if mode != "transition":
-            raise ConnectionCheckFailed("Production job lacks a verified connection binding")
-        raw = os.environ.get("SCRIBEFLOW_JOB_GRANT_TRANSITION_UNTIL", "")
-        if not re.fullmatch(r"[0-9]{1,12}", raw):
-            raise ConnectionCheckFailed("Missing job grant transition deadline")
-        deadline = int(raw)
-        def check_transition():
-            remaining = deadline - time.time()
-            if not 0 < remaining <= 1800:
-                raise ConnectionCheckFailed("Job grant transition window has ended")
-        check_transition()
-        # Even an already running legacy execution stops at its next operation
-        # checkpoint after the bounded window. It has no per-grant identifier.
-        yield check_transition
-        return
-    if not isinstance(key, str) or credential.owner != owner:
+    if not valid_grant_key(key) or not owner or credential.owner != owner:
         raise ConnectionCheckFailed("Job owner does not match the original connection")
     from google.auth import default
     from google.auth.transport.requests import AuthorizedSession
@@ -91,8 +66,7 @@ def run_job() -> dict:
         try:
             publication = {"publish_callback": _checkpoint_publication,
                            "before_inference": _mark_inference} if _execution_resource() else {}
-            if authorization_check is not None:
-                publication["authorization_check"] = authorization_check
+            publication["authorization_check"] = authorization_check
             if profile is not None:
                 publication["binary_transfer"] = CloudWorkspaceTransfer(credential, file_id, private, profile)
             return transcribe_drive(

@@ -42,12 +42,9 @@ class DriveCredential:
         if self.expires_at - time.time() < MIN_TOKEN_SECONDS:
             raise PermissionError("Google Drive authorization is too close to expiry; reconnect and retry")
         from .cloud_grant import valid_grant_key
-        if self.connection_grant and (not valid_grant_key(self.connection_grant) or not self.owner):
+        if not valid_grant_key(self.connection_grant) or not isinstance(self.owner, str) or not self.owner:
             raise PermissionError("Invalid connection binding")
-        fields = [file_id, self.access_token, self.expires_at]
-        if self.connection_grant:
-            fields += [self.connection_grant, self.owner]
-        payload = json.dumps(fields).encode()
+        payload = json.dumps([file_id, self.access_token, self.expires_at, self.connection_grant, self.owner]).encode()
         return Fernet(os.environ["SCRIBEFLOW_DRIVE_JOB_KEY"]).encrypt(payload).decode()
 
     @classmethod
@@ -57,11 +54,10 @@ class DriveCredential:
         payload = Fernet(os.environ["SCRIBEFLOW_DRIVE_JOB_KEY"]).decrypt(envelope)
         from .cloud_grant import valid_grant_key
         fields = json.loads(payload)
-        if not isinstance(fields, list) or len(fields) not in (3, 5):
+        if not isinstance(fields, list) or len(fields) != 5:
             raise PermissionError("Invalid job authorization binding")
-        bound_file, token, expires_at = fields[:3]
-        key, owner = fields[3:] if len(fields) == 5 else ("", "")
-        if len(fields) == 5 and (not valid_grant_key(key) or not isinstance(owner, str) or not owner):
+        bound_file, token, expires_at, key, owner = fields
+        if not valid_grant_key(key) or not isinstance(owner, str) or not owner:
             raise PermissionError("Invalid job authorization binding")
         if (bound_file != file_id or not isinstance(token, str) or not token
                 or type(expires_at) is not int or expires_at - time.time() < JOB_TIMEOUT_SECONDS + 60):

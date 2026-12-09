@@ -11,7 +11,8 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from contextlib import nullcontext
+from unittest.mock import Mock, patch
 
 from scribeflow.cache import cache_stats, clean_cache, retain_failed_cache
 from scribeflow.engine import MODEL, hash_file, transcribe_file
@@ -199,7 +200,8 @@ class CloudTemporaryStorageTests(unittest.TestCase):
                             with patch(
                                 "scribeflow.cloud_worker.transcribe_drive",
                                 side_effect=simulate_transcription,
-                            ), patch("scribeflow.cloud_worker.DriveCredential.open", return_value=object()):
+                            ), patch("scribeflow.cloud_worker.DriveCredential.open", return_value=object()), patch(
+                                "scribeflow.cloud_worker._job_authorization", return_value=nullcontext(Mock())):
                                 if fail:
                                     with self.assertRaisesRegex(RuntimeError, "upload"):
                                         run_job()

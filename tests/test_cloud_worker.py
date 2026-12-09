@@ -2,7 +2,8 @@ import os
 import time
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from contextlib import nullcontext
+from unittest.mock import Mock, patch
 
 from scribeflow.cloud_worker import main, run_job
 from scribeflow.cloud_grant import ConnectionRevoked, ConnectionCheckFailed
@@ -35,6 +36,7 @@ class CloudWorkerTests(unittest.TestCase):
 
     def test_context_and_target_reach_direct_drive_transcription(self):
         credential = object()
+        check = Mock()
         with patch.dict(os.environ, {
             **self.env,
             "SCRIBEFLOW_KEYWORDS_JSON": '["Kubernetes", "OAuth"]',
@@ -45,7 +47,7 @@ class CloudWorkerTests(unittest.TestCase):
             "SCRIBEFLOW_TRANSCRIPT_FILE_ID": "text_" + "b" * 25,
         }, clear=True), patch(
             "scribeflow.cloud_worker.DriveCredential.open", return_value=credential
-        ) as open_credential, patch(
+        ) as open_credential, patch("scribeflow.cloud_worker._job_authorization", return_value=nullcontext(check)), patch(
             "scribeflow.cloud_worker.transcribe_drive", return_value={"ok": True}
         ) as transcribe:
             self.assertTrue(run_job()["ok"])
@@ -55,7 +57,7 @@ class CloudWorkerTests(unittest.TestCase):
                 credential, self.audio_id, private,
                 keywords=("Kubernetes", "OAuth"), prompt="Technical discussion",
                 language="en", replace_existing=True, output_format="md",
-                transcript_file_id="text_" + "b" * 25,
+                transcript_file_id="text_" + "b" * 25, authorization_check=check,
             )
             self.assertFalse(private.exists())
 
@@ -63,6 +65,7 @@ class CloudWorkerTests(unittest.TestCase):
         env = {**self.env, "SCRIBEFLOW_REQUEST_MODEL": "gemini-3.5-transcribe", "SCRIBEFLOW_REQUEST_DETAIL": "speakers"}
         env.pop("OPENAI_API_KEY")
         with patch.dict(os.environ, env, clear=True), \
+             patch("scribeflow.cloud_worker._job_authorization", return_value=nullcontext(Mock())), \
              patch("scribeflow.cloud_worker.DriveCredential.open", return_value=object()), \
              patch("scribeflow.cloud_worker.transcribe_drive", return_value={"ok":True}) as transcribe:
             self.assertTrue(run_job()["ok"])
@@ -106,48 +109,21 @@ class CloudWorkerTests(unittest.TestCase):
             checkpoint.return_value.assert_called_once_with()
             self.assertIs(transcribe.call_args.kwargs["authorization_check"], checkpoint.return_value)
 
-    def test_transition_accepts_legacy_but_never_bypasses_bound_grant(self):
+    def test_old_envelope_is_rejected_before_any_drive_or_inference(self):
+        import json
         from cryptography.fernet import Fernet
-        from scribeflow.cloud_worker import _job_authorization
-        binding = "sf-oauth-v2-" + "a" * 64 + "__" + "b" * 43
-        legacy = DriveCredential("synthetic", int(time.time()) + 3600)
-        bound = DriveCredential("synthetic", int(time.time()) + 3600, binding, "google-user")
-        env = {**self.env, "GOOGLE_CLOUD_PROJECT": "demo-synthetic", "CLOUD_RUN_JOB": "worker",
-               "SCRIBEFLOW_DRIVE_JOB_KEY": Fernet.generate_key().decode(),
-               "SCRIBEFLOW_JOB_GRANT_TRANSITION_UNTIL": str(int(time.time()) + 900)}
-        with patch.dict(os.environ, env, clear=True), \
-             patch("google.auth.default", return_value=(object(), None)), \
-             patch("google.auth.transport.requests.AuthorizedSession"), \
-             patch("scribeflow.cloud_worker.GrantCheckpoint") as checkpoint:
-            for mode, accepts_legacy in (("transition", True), ("required", False), ("invalid", False)):
-                with self.subTest(mode=mode), patch.dict(os.environ, {"SCRIBEFLOW_JOB_GRANT_MODE": mode}):
-                    old = DriveCredential.open(legacy.seal(self.audio_id), self.audio_id)
-                    new = DriveCredential.open(bound.seal(self.audio_id), self.audio_id)
-                    if accepts_legacy:
-                        with _job_authorization(old, "google-user") as guard:
-                            self.assertTrue(callable(guard))
-                            guard()
-                            with patch("scribeflow.cloud_worker.time.time", return_value=int(env["SCRIBEFLOW_JOB_GRANT_TRANSITION_UNTIL"]) + 1):
-                                with self.assertRaises(ConnectionCheckFailed):
-                                    guard()
-                    else:
-                        with self.assertRaises(ConnectionCheckFailed), _job_authorization(old, "google-user"):
-                            self.fail("Unbound execution was accepted")
-                    checkpoint.return_value.side_effect = ConnectionRevoked("synthetic revoked")
-                    with self.assertRaises(ConnectionCheckFailed if mode == "invalid" else ConnectionRevoked), \
-                         _job_authorization(new, "google-user"):
-                        self.fail("Revoked execution was accepted")
-            checkpoint.return_value.side_effect = None
-            for mode in ("transition", "required"):
-                with patch.dict(os.environ, {"SCRIBEFLOW_JOB_GRANT_MODE": mode}), \
-                     _job_authorization(new, "google-user") as guard:
-                    self.assertIs(guard, checkpoint.return_value)
-            for deadline in ("", "invalid", str(int(time.time()) - 1), str(int(time.time()) + 3600)):
-                with patch.dict(os.environ, {"SCRIBEFLOW_JOB_GRANT_MODE": "transition", "SCRIBEFLOW_JOB_GRANT_TRANSITION_UNTIL": deadline}):
-                    with self.assertRaises(ConnectionCheckFailed), _job_authorization(old, "google-user"):
-                        self.fail("Unbounded or expired transition was accepted")
-                    with _job_authorization(new, "google-user") as guard:
-                        self.assertIs(guard, checkpoint.return_value)
+        key = Fernet.generate_key()
+        old = Fernet(key).encrypt(json.dumps([self.audio_id, "synthetic", int(time.time()) + 3600]).encode()).decode()
+        with patch.dict(os.environ, {**self.env, "SCRIBEFLOW_DRIVE_JOB_KEY": key.decode(),
+                                     "SCRIBEFLOW_LINKED_DRIVE_ENVELOPE": old}, clear=True), \
+             patch("scribeflow.cloud_worker.GrantCheckpoint") as check, \
+             patch("scribeflow.cloud_worker.transcribe_drive") as transcribe:
+            with self.assertRaises(PermissionError):
+                run_job()
+            check.assert_not_called()
+            transcribe.assert_not_called()
+            with self.assertRaises(PermissionError):
+                DriveCredential("synthetic", int(time.time()) + 3600).seal(self.audio_id)
 
     def test_job_error_does_not_log_secret(self):
         with patch("scribeflow.cloud_worker.run_job", side_effect=RuntimeError("API KEY SECRET")):
@@ -157,8 +133,10 @@ class CloudWorkerTests(unittest.TestCase):
 
     def test_remote_transfer_is_explicit_and_uses_bound_job_credential(self):
         credential = object()
+        check = Mock()
         with patch.dict(os.environ, {**self.env, "SCRIBEFLOW_REMOTE_TRANSFER": "official-cli",
                                      "SCRIBEFLOW_GWSCLI_PROFILES": '{"google-user":"native-profile"}'}, clear=True), \
+             patch("scribeflow.cloud_worker._job_authorization", return_value=nullcontext(check)), \
              patch("scribeflow.cloud_worker.DriveCredential.open", return_value=credential), \
              patch("scribeflow.cloud_worker.CloudWorkspaceTransfer") as transfer, \
              patch("scribeflow.cloud_worker.transcribe_drive", return_value={"ok": True}) as transcribe:
@@ -170,8 +148,10 @@ class CloudWorkerTests(unittest.TestCase):
 
     def test_unenrolled_account_uses_only_its_own_direct_mcp_grant(self):
         credential = object()
+        check = Mock()
         with patch.dict(os.environ, {**self.env, "SCRIBEFLOW_REMOTE_TRANSFER": "official-cli",
                                      "SCRIBEFLOW_GWSCLI_PROFILES": '{"other-user":"native-profile"}'}, clear=True), \
+             patch("scribeflow.cloud_worker._job_authorization", return_value=nullcontext(check)), \
              patch("scribeflow.cloud_worker.DriveCredential.open", return_value=credential), \
              patch("scribeflow.cloud_worker.CloudWorkspaceTransfer") as transfer, \
              patch("scribeflow.cloud_worker.transcribe_drive", return_value={"ok": True}) as transcribe:

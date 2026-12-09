@@ -6,7 +6,6 @@ import os
 import re
 import subprocess
 import sys
-import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -16,7 +15,7 @@ REPOSITORY = "scribeflow"
 PROJECT = os.environ["GCP_PROJECT"]
 
 
-def release_gate(primary_update=None):
+def release_gate(primary_update=None, *, strict_cutover=False):
     """Do not allow an incomplete migration candidate to mutate production."""
     try:
         status = json.loads(Path(__file__).with_name("cloud-release-status.json").read_text())
@@ -25,11 +24,16 @@ def release_gate(primary_update=None):
     if primary_update is not None:
         previous, candidate = primary_update
         worker_candidate = status.get("worker_grant_candidate", {})
-        if worker_candidate.get("image") == candidate and worker_candidate.get("deployed") is not True:
-            sys.exit("Worker grant candidate requires the reviewed staged transition; ordinary update blocked.")
-        review = status.get("compatible_primary_update", {})
+        if not strict_cutover and worker_candidate.get("image") == candidate and worker_candidate.get("deployed") is not True:
+            sys.exit("Worker grant candidate requires an explicitly reviewed strict cutover; ordinary update blocked.")
+        review = status.get("strict_cutover_review" if strict_cutover else "compatible_primary_update", {})
         primary = status.get("primary_verification", {})
         immutable = r"ghcr\.io/[a-z0-9._/-]+@sha256:[a-f0-9]{64}"
+        if strict_cutover and (review.get("ci_status") != "completed" or review.get("ci_conclusion") != "success"
+                or any(review.get("ci_jobs", {}).get(k, {}).get("conclusion") != "success"
+                       for k in ("unittest", "firestore-emulator", "image"))
+                or review.get("legacy_requests_rejected_before_inference") is not True):
+            sys.exit("Strict cutover blocked: successful CI and reviewed fail-closed job protocol required.")
         if (primary.get("image") == previous
                 and review.get("from_image") == previous
                 and review.get("to_image") == candidate
@@ -39,7 +43,8 @@ def release_gate(primary_update=None):
                 and review.get("authorized") is True
                 and isinstance(review.get("ci_run"), int)
                 and review["ci_run"] > 0):
-            print("Reviewed compatible update of the existing primary deployment only.")
+            print("Reviewed one-way strict cutover; no legacy rollback." if strict_cutover else
+                  "Reviewed compatible update of the existing primary deployment only.")
             return
         sys.exit("Primary update blocked: exact reviewed immutable image pair required.")
     if (not isinstance(status, dict) or status.get("production_ready") is not True
@@ -130,162 +135,6 @@ def rollout_plan(expected=None):
     print(f"Current Worker image reference: {image}")
     print("Worker ready; no active or unconfirmed executions.")
     print("Read-only preflight only. Registry availability and actual rollback remain to be verified.")
-
-
-def oauth_activation_plan(apply=False, *, baseline=None):
-    """Activate local revocation only from a reviewed, guard-only deployment.
-
-    The default is read-only. All legacy revisions must already have been
-    retired after a verified guard rollout; deleting them is a separate
-    operator action. A guard-only revision is the subsequent rollback target.
-    """
-    try:
-        release = json.loads(Path(__file__).with_name("cloud-release-status.json").read_text())
-        checkpoint = json.loads(Path(baseline).read_text())
-    except (OSError, TypeError, ValueError):
-        sys.exit("OAuth activation requires a reviewed release and private recovery checkpoint.")
-    review = release.get("oauth_activation_review", {})
-    service, worker_region, job, image = selected_target()
-    gateway_region = region(service)
-    current = service.get("status", {}).get("latestReadyRevisionName")
-    digest = review.get("guard_digest", "")
-    primary = release.get("primary_verification", {})
-    if (review.get("authorized") is not True or review.get("emulator_verified") is not True
-            or not isinstance(review.get("ci_run"), int) or review["ci_run"] <= 0
-            or review["ci_run"] != primary.get("ci_run")
-            or not re.fullmatch(r"ghcr\.io/[^@]+@sha256:[a-f0-9]{64}", image)
-            or review.get("image") != image or primary.get("image") != image
-            or not current or review.get("guard_revision") != current
-            or not re.fullmatch(r"[^\s]+@sha256:[a-f0-9]{64}", digest)):
-        sys.exit("OAuth activation blocked: exact verified guard image, revision, digest and CI review required.")
-    expected = {"phase": "verified_current_baseline", "project": PROJECT,
-                "gateway": SERVICE, "worker": job, "gateway_region": gateway_region,
-                "worker_region": worker_region, "gateway_revision": current, "image": image}
-    if any(checkpoint.get(k) != v for k, v in expected.items()):
-        sys.exit("OAuth activation blocked: recovery checkpoint does not match current guard revision.")
-    containers = service["spec"]["template"]["spec"]["containers"]
-    mode = [e for e in containers[0].get("env", []) if e.get("name") == "SCRIBEFLOW_OAUTH_LOCAL_REVOCATION"]
-    if len(containers) != 1 or len(mode) > 1 or (mode and mode[0].get("value") != "0"):
-        sys.exit("OAuth activation requires a guard-only Gateway (mode absent or 0).")
-    rollout_plan((gateway_region, worker_region, job, image))
-    revisions = query("run", "revisions", "list", f"--service={SERVICE}", f"--region={gateway_region}")
-    if (not any(r.get("metadata", {}).get("name") == current for r in revisions)
-            or any(r.get("status", {}).get("imageDigest") != digest for r in revisions)):
-        sys.exit("OAuth activation blocked: retire all unguarded revisions after live guard verification.")
-    # Recheck the target immediately before the only permitted mutation.
-    fresh, fresh_region, fresh_job, fresh_image = selected_target()
-    if (fresh_region, fresh_job, fresh_image) != (worker_region, job, image) or fresh.get("spec") != service.get("spec") or fresh.get("status", {}).get("traffic") != service.get("status", {}).get("traffic") or fresh.get("status", {}).get("latestReadyRevisionName") != current:
-        sys.exit("OAuth activation blocked: deployment changed during preflight.")
-    print(f"Verified guard-only revision {current}; all retained revisions use its guarded image.")
-    print("Keep this revision as the rollback target. Never route traffic to an older unguarded image.")
-    if apply:
-        mutate("run", "services", "update", SERVICE, f"--region={gateway_region}",
-               "--update-env-vars=SCRIBEFLOW_OAUTH_LOCAL_REVOCATION=1")
-        print("Local OAuth revocation enabled; verify new revision, OAuth discovery and existing connections.")
-    else:
-        print("Dry run: no Cloud resources changed.")
-
-
-def worker_grant_transition(stage, apply=False, *, baseline=None):
-    """Three reviewed, independently verifiable steps; never auto-roll back."""
-    mode_key = "SCRIBEFLOW_JOB_GRANT_MODE"
-    deadline_key = "SCRIBEFLOW_JOB_GRANT_TRANSITION_UNTIL"
-    try:
-        release = json.loads(Path(__file__).with_name("cloud-release-status.json").read_text())
-        checkpoint = json.loads(Path(baseline).read_text())
-    except (OSError, TypeError, ValueError):
-        sys.exit("Worker grant transition requires a reviewed release and recovery checkpoint.")
-    candidate = release.get("worker_grant_candidate", {})
-    review = release.get("worker_grant_transition_review", {})
-    old, new = review.get("from_image", ""), review.get("to_image", "")
-    ci = review.get("ci_run")
-    deadline = review.get("deadline")
-    immutable = r"ghcr\.io/[a-z0-9._/-]+@sha256:[a-f0-9]{64}"
-    if (stage not in {"prepare", "switch", "enforce"}
-            or review.get("authorized") is not True
-            or candidate.get("ci_status") != "completed" or candidate.get("ci_conclusion") != "success"
-            or any(candidate.get("ci_jobs", {}).get(k, {}).get("conclusion") != "success" for k in ("unittest", "firestore-emulator", "image"))
-            or not isinstance(ci, int) or ci <= 0 or candidate.get("ci_run") != ci
-            or candidate.get("image") != new or old == new
-            or not re.fullmatch(immutable, old) or not re.fullmatch(immutable, new)
-            or release.get("primary_verification", {}).get("image") != old
-            or type(deadline) is not int or deadline <= 0):
-        sys.exit("Worker grant transition blocked: exact reviewed CI and immutable image pair required.")
-    if stage != "enforce" and not 60 < deadline - time.time() <= 1800:
-        sys.exit("Worker grant transition blocked: deadline must be within 30 minutes with time remaining.")
-
-    service, worker_region, job, gateway_image = selected_target()
-    gateway_region = region(service)
-    status = service.get("status", {})
-    current = status.get("latestReadyRevisionName")
-    traffic = status.get("traffic", [])
-    if (not current or len(traffic) != 1 or traffic[0].get("revisionName") != current
-            or traffic[0].get("percent") != 100 or traffic[0].get("tag")
-            or status.get("latestCreatedRevisionName", current) != current):
-        sys.exit("Worker grant transition blocked: Gateway must have one fully ready untagged traffic target.")
-    containers = service["spec"]["template"]["spec"]["containers"]
-    if len(containers) != 1 or [e.get("value") for e in containers[0].get("env", []) if e.get("name") == "SCRIBEFLOW_OAUTH_LOCAL_REVOCATION"] != ["1"]:
-        sys.exit("Worker grant transition blocked: active OAuth revocation must be preserved.")
-    expected = {"phase": "verified_current_baseline", "project": PROJECT, "gateway": SERVICE,
-                "worker": job, "gateway_region": gateway_region, "worker_region": worker_region,
-                "gateway_revision": review.get("from_revision"), "image": old,
-                "oauth_revocation_mode": "1", "gateway_digest": review.get("from_digest")}
-    if (not re.fullmatch(r"[^\s]+@sha256:[a-f0-9]{64}", str(review.get("from_digest", "")))
-            or not review.get("from_revision") or any(checkpoint.get(k) != v for k, v in expected.items())):
-        sys.exit("Worker grant transition blocked: original verified recovery checkpoint mismatch.")
-
-    worker = query("run", "jobs", "describe", job, f"--region={worker_region}")
-    ws = worker_spec(worker)
-    if (len(ws["containers"]) != 1 or not any(c.get("type") == "Ready" and c.get("status") == "True"
-            for c in worker.get("status", {}).get("conditions", []))):
-        sys.exit("Worker grant transition blocked: Worker is not ready.")
-    wc = ws["containers"][0]
-    env = {e["name"]: e.get("value") for e in wc.get("env", [])}
-    expected_gateway = new if stage == "enforce" else old
-    expected_worker = old if stage == "prepare" else new
-    if gateway_image != expected_gateway or wc.get("image") != expected_worker:
-        sys.exit("Worker grant transition blocked: image pair does not match requested stage.")
-    if stage == "prepare":
-        if mode_key in env or deadline_key in env:
-            sys.exit("Worker grant transition blocked: unexpected existing transition settings.")
-    elif (env.get(mode_key) != "transition" or env.get(deadline_key) != str(deadline)):
-        sys.exit("Worker grant transition blocked: exact temporary settings required.")
-    revision = query("run", "revisions", "describe", current, f"--region={gateway_region}")
-    digest = revision.get("status", {}).get("imageDigest", "")
-    if revision.get("metadata", {}).get("name") != current:
-        sys.exit("Worker grant transition blocked: unexpected Gateway revision metadata.")
-    if stage == "enforce":
-        live = review.get("verified_gateway", {})
-        if (live.get("revision") != current or live.get("digest") != digest
-                or not re.fullmatch(r"[^\s]+@sha256:[a-f0-9]{64}", digest)
-                or live.get("profile_history_verified") is not True or live.get("oauth_verified") is not True):
-            sys.exit("Worker grant transition blocked: verify the new live Gateway before strict enforcement.")
-    elif current != review["from_revision"] or digest != review["from_digest"]:
-        sys.exit("Worker grant transition blocked: original Gateway revision changed.")
-    require_idle_worker(worker_region, job)
-    fresh, fr, fj, fi = selected_target()
-    fresh_worker = query("run", "jobs", "describe", job, f"--region={worker_region}")
-    if ((fr, fj, fi) != (worker_region, job, gateway_image) or fresh.get("spec") != service.get("spec")
-            or fresh.get("status", {}).get("traffic") != traffic
-            or fresh.get("status", {}).get("latestReadyRevisionName") != current
-            or fresh.get("status", {}).get("latestCreatedRevisionName", current) != current
-            or fresh_worker.get("spec") != worker.get("spec")):
-        sys.exit("Worker grant transition blocked: deployment changed during preflight.")
-    if stage != "enforce" and not 60 < deadline - time.time() <= 1800:
-        sys.exit("Worker grant transition blocked: deadline changed or too little time remains.")
-    print(f"Worker grant transition: {stage}; verified image pair and idle Worker.")
-    if not apply:
-        print("Dry run: no Cloud resources changed.")
-        return
-    if stage == "prepare":
-        mutate("run", "jobs", "update", job, f"--region={worker_region}", f"--image={new}",
-               f"--update-env-vars={mode_key}=transition,{deadline_key}={deadline}")
-    elif stage == "switch":
-        mutate("run", "services", "update", SERVICE, f"--region={gateway_region}", f"--image={new}")
-    else:
-        mutate("run", "jobs", "update", job, f"--region={worker_region}",
-               f"--remove-env-vars={mode_key},{deadline_key}")
-    print("Stage applied; verify current settings and readiness before proceeding. No automatic rollback.")
 
 
 def native_profile_config():
@@ -647,25 +496,14 @@ if __name__ == "__main__":
         release_gate()
     elif len(sys.argv) == 4 and sys.argv[1] == "primary-update-gate":
         release_gate(sys.argv[2:])
+    elif len(sys.argv) == 4 and sys.argv[1] == "strict-cutover-gate":
+        release_gate(sys.argv[2:], strict_cutover=True)
     elif sys.argv[1:] == ["target"]:
         target()
     elif sys.argv[1:] == ["rollout-plan"]:
         rollout_plan()
     elif len(sys.argv) == 6 and sys.argv[1] == "rollout-check":
         rollout_plan(sys.argv[2:])
-    elif len(sys.argv) >= 2 and sys.argv[1] == "oauth-activate":
-        parser = argparse.ArgumentParser(description="Activate reviewed local OAuth revocation; default dry run.")
-        parser.add_argument("--apply", action="store_true")
-        parser.add_argument("--baseline", required=True)
-        options = parser.parse_args(sys.argv[2:])
-        oauth_activation_plan(options.apply, baseline=options.baseline)
-    elif len(sys.argv) >= 2 and sys.argv[1] == "worker-grant-transition":
-        parser = argparse.ArgumentParser(description="Migrate encrypted job envelopes in reviewed stages; default dry run.")
-        parser.add_argument("stage", choices=("prepare", "switch", "enforce"))
-        parser.add_argument("--baseline", required=True)
-        parser.add_argument("--apply", action="store_true")
-        options = parser.parse_args(sys.argv[2:])
-        worker_grant_transition(options.stage, options.apply, baseline=options.baseline)
     elif sys.argv[1:] == ["native-profile-config"]:
         native_profile_config()
     elif sys.argv[1:] == ["native-migration-plan"]:
@@ -692,4 +530,4 @@ if __name__ == "__main__":
               verified_revision=options.verified_revision,
               keep_revisions=options.keep_revision, registry=options.registry)
     else:
-        sys.exit("Usage: cloud-run-resources.py release-gate|primary-update-gate CURRENT_IMAGE TARGET_IMAGE|target|rollout-plan|rollout-check GATEWAY_REGION WORKER_REGION JOB IMAGE|oauth-activate --baseline PATH [--apply]|worker-grant-transition prepare|switch|enforce --baseline PATH [--apply]|native-profile-config|native-migration-plan|inventory|retention|require-idle-worker REGION JOB|disconnect-all [--apply --google-grant-revoked]|prune [--apply] [--registry] [--baseline PATH --verified-revision NAME --keep-revision NAME]")
+        sys.exit("Usage: cloud-run-resources.py release-gate|primary-update-gate CURRENT_IMAGE TARGET_IMAGE|strict-cutover-gate CURRENT_IMAGE TARGET_IMAGE|target|rollout-plan|rollout-check GATEWAY_REGION WORKER_REGION JOB IMAGE|native-profile-config|native-migration-plan|inventory|retention|require-idle-worker REGION JOB|disconnect-all [--apply --google-grant-revoked]|prune [--apply] [--registry] [--baseline PATH --verified-revision NAME --keep-revision NAME]")
