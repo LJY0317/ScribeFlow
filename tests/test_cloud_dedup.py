@@ -394,38 +394,59 @@ class FirestoreRestClaimsTests(unittest.TestCase):
 
     def test_conditional_retry_uses_previous_update_time(self):
         old = {"updateTime": "2026-11-14T00:00:00Z", **_starting_document(10)}
-        self.session.request.return_value = self.response(412)
+        self.session.request.return_value = self.response(400, {"error": {"status": "FAILED_PRECONDITION"}})
         self.assertIsNone(self.claims.reset(self.key, old, 11))
         args, kwargs = self.session.request.call_args
-        self.assertEqual(args[0], "PATCH")
+        self.assertEqual(args[0], "POST")
+        self.assertTrue(args[1].endswith("/documents:commit"))
         self.assertEqual(
-            kwargs["params"]["currentDocument.updateTime"], old["updateTime"],
+            kwargs["json"]["writes"][0]["currentDocument"]["updateTime"], old["updateTime"],
         )
+
+    def test_commit_invalid_argument_is_not_treated_as_a_lost_race(self):
+        self.session.request.return_value = self.response(400, {"error": {"status": "INVALID_ARGUMENT"}})
+        with self.assertRaises(RuntimeError):
+            self.claims.reset(self.key, {"updateTime": "2026-11-14T00:00:00Z"}, 11)
+
+    def test_commit_requires_a_server_version_and_returns_the_exact_fields(self):
+        old = {"updateTime": "2026-11-14T00:00:00Z"}
+        new = "2026-11-14T00:00:01.123456Z"
+        self.session.request.return_value = self.response(200, {"writeResults": [{"updateTime": new}]})
+        self.assertEqual(self.claims.reset(self.key, old, 11), {**_starting_document(11), "updateTime": new})
+        self.session.request.return_value = self.response(200, {"writeResults": [{}]})
+        with self.assertRaises(ValueError):
+            self.claims.reset(self.key, old, 11)
 
     def test_delete_releases_only_the_claimed_version(self):
         claim = {"updateTime": "2026-11-14T00:00:00Z"}
         for status, released in ((200, True), (404, False), (409, False), (412, False)):
             with self.subTest(status=status):
-                self.session.request.return_value = self.response(status)
+                self.session.request.return_value = self.response(status, {"writeResults": [{}]} if status == 200 else None)
                 self.assertEqual(self.claims.delete(self.key, claim), released)
                 args, kwargs = self.session.request.call_args
-                self.assertEqual(args[0], "DELETE")
-                self.assertTrue(args[1].endswith("/" + self.key))
-                self.assertEqual(kwargs["params"]["currentDocument.updateTime"], claim["updateTime"])
+                self.assertEqual(args[0], "POST")
+                self.assertTrue(args[1].endswith("/documents:commit"))
+                write, = kwargs["json"]["writes"]
+                self.assertTrue(write["delete"].endswith("/" + self.key))
+                self.assertEqual(write["currentDocument"]["updateTime"], claim["updateTime"])
 
     def test_publish_is_conditional_on_owner_version(self):
         old = {"updateTime": "2026-11-14T00:00:00Z", **_starting_document(10)}
-        self.session.request.return_value = self.response(200)
+        self.session.request.return_value = self.response(200, {"writeResults": [{"updateTime": "2026-11-14T00:00:01Z"}]})
         self.claims.publish(self.key, old, OPERATION)
         _, kwargs = self.session.request.call_args
+        write, = kwargs["json"]["writes"]
         self.assertEqual(
-            kwargs["params"]["currentDocument.updateTime"], old["updateTime"],
+            write["currentDocument"]["updateTime"], old["updateTime"],
         )
+        fields = write["update"]["fields"]
         self.assertEqual(
-            kwargs["json"]["fields"]["operation"]["stringValue"], OPERATION,
+            fields["operation"]["stringValue"], OPERATION,
         )
-        self.assertIn("expires_at", kwargs["json"]["fields"])
-        self.assertIn("timestampValue", kwargs["json"]["fields"]["expires_at"])
+        self.assertIn("timestampValue", fields["expires_at"])
+        self.session.request.return_value = self.response(400, {"error": {"status": "FAILED_PRECONDITION"}})
+        with self.assertRaises(RuntimeError):
+            self.claims.publish(self.key, old, OPERATION)
 
     def test_result_receipt_uses_existing_collection_and_expiration(self):
         self.session.request.return_value = self.response(200)

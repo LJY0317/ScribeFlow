@@ -84,6 +84,38 @@ class FirestoreEmulatorTests(scenarios.LocalOAuthTests):
             with self.assertRaises(ConnectionRevoked):
                 await asyncio.to_thread(a)
 
+    async def test_rest_claim_commit_enforces_versions_and_releases_only_current_lock(self):
+        import requests
+        from scribeflow.cloud_dedup import FirestoreJobClaims
+
+        endpoint = "http://" + os.environ["FIRESTORE_EMULATOR_HOST"]
+        with requests.Session() as session:
+            claims = FirestoreJobClaims(self.project, session)
+            claims.documents_url = claims.documents_url.replace("https://firestore.googleapis.com", endpoint)
+            claims.collection_url = claims.collection_url.replace("https://firestore.googleapis.com", endpoint)
+            def check():
+                key = "test-claim"
+                now = int(time.time())
+                first = claims.create(key, now, owner="first")
+                self.assertIsNotNone(first)
+                self.assertIsNone(claims.create(key, now, owner="other"))
+                operation = "projects/demo/locations/local/operations/synthetic"
+                claims.publish(key, first, operation)
+                published = claims.read(key)
+                self.assertEqual(published["fields"]["operation"]["stringValue"], operation)
+                self.assertFalse(claims.delete(key, first))
+                self.assertIsNone(claims.reset(key, first, now + 1, owner="stale"))
+                with self.assertRaises(RuntimeError):
+                    claims.publish(key, first, "stale-operation")
+                second = claims.reset(key, published, now + 2, owner="second")
+                self.assertIsNotNone(second)
+                self.assertEqual(claims.read(key)["updateTime"], second["updateTime"])
+                self.assertEqual(claims.read(key)["fields"], second["fields"])
+                self.assertFalse(claims.delete(key, published))
+                self.assertTrue(claims.delete(key, second))
+                self.assertIsNone(claims.read(key))
+            await asyncio.to_thread(check)
+
     async def test_revocation_discards_only_selected_connection_draft(self):
         import requests
         from scribeflow.cloud_grant import GrantCheckpoint, ConnectionRevoked

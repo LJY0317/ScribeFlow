@@ -71,10 +71,8 @@ class FirestoreJobClaims:
         self, project: str, session: Any,
     ) -> None:
         self.session = session
-        self.documents_url = (
-            f"https://firestore.googleapis.com/v1/projects/{project}/"
-            f"databases/{DATABASE}/documents"
-        )
+        self.documents_name = f"projects/{project}/databases/{DATABASE}/documents"
+        self.documents_url = "https://firestore.googleapis.com/v1/" + self.documents_name
         self.collection_url = f"{self.documents_url}/{COLLECTION}"
 
     def _document_url(self, key: str) -> str:
@@ -102,37 +100,51 @@ class FirestoreJobClaims:
 
     def reset(self, key: str, previous: dict, now: int, *, owner: str = "", output_format: str = "txt") -> dict | None:
         """Compare-and-swap a terminal or explicitly retried stale claim."""
-        response = self.session.request(
-            "PATCH", self._document_url(key),
-            params={"currentDocument.updateTime": previous["updateTime"]},
-            json=_starting_document(now, owner, output_format), timeout=20,
-        )
+        return self.replace_if_current(key, previous, _starting_document(now, owner, output_format)["fields"])
+
+    def _conditional_write(self, key: str, previous: dict, fields: dict | None) -> dict | None:
+        # Use the official commit API with a JSON precondition, avoiding
+        # timestamp query-string transcoding in the REST adapter.
+        # The same exact server version is required for every conditional write.
+        name = self.documents_name + "/" + COLLECTION + "/" + key
+        version = previous["updateTime"]
+        if not isinstance(version, str) or not version:
+            raise ValueError("Missing Firestore document version")
+        write = ({"update": {"name": name, "fields": fields}} if fields is not None else {"delete": name})
+        write["currentDocument"] = {"updateTime": version}
+        response = self.session.request("POST", self.documents_url + ":commit",
+                                        json={"writes": [write]}, timeout=20)
         if response.status_code in (404, 409, 412):
-            return None  # lost race; another caller owns this claim
+            return None
+        if response.status_code == 400:
+            error = response.json().get("error", {})
+            if isinstance(error, dict) and error.get("status") == "FAILED_PRECONDITION":
+                return None
         response.raise_for_status()
-        return response.json()
+        writes = response.json().get("writeResults")
+        if not isinstance(writes, list) or len(writes) != 1 or not isinstance(writes[0], dict):
+            raise ValueError("Missing Firestore write result")
+        return writes[0]
+
+    def replace_if_current(self, key: str, previous: dict, fields: dict) -> dict | None:
+        """Replace exactly one document and return the committed version."""
+        written = self._conditional_write(key, previous, fields)
+        if written is None:
+            return None
+        version = written.get("updateTime")
+        if not isinstance(version, str) or not version:
+            raise ValueError("Missing committed Firestore document version")
+        return {"fields": fields, "updateTime": version}
 
     def delete(self, key: str, claim: dict) -> bool:
         """Release only the exact claim version; never delete a newer owner."""
-        response = self.session.request(
-            "DELETE", self._document_url(key),
-            params={"currentDocument.updateTime": claim["updateTime"]}, timeout=20,
-        )
-        if response.status_code in (404, 409, 412):
-            return False
-        response.raise_for_status()
-        return True
+        return self._conditional_write(key, claim, None) is not None
 
     def publish(self, key: str, claim: dict, operation: str) -> None:
         """Save the Cloud Run operation using the exact claimed version."""
-        fields = claim["fields"]
-        response = self.session.request(
-            "PATCH", self._document_url(key),
-            params={"currentDocument.updateTime": claim["updateTime"]},
-            json={"fields": {**fields, "operation": {"stringValue": operation}}},
-            timeout=20,
-        )
-        response.raise_for_status()
+        fields = {**claim["fields"], "operation": {"stringValue": operation}}
+        if self.replace_if_current(key, claim, fields) is None:
+            raise RuntimeError("Firestore claim changed before the operation was recorded")
 
     @staticmethod
     def _result_key(execution: str) -> str:

@@ -173,10 +173,9 @@ class CloudPublicationStore:
                   "expires_unix": {"integerValue": str(expires)},
                   "output_format": {"stringValue": draft.output_format},
                   "draft": {"stringValue": _cipher().encrypt(raw).decode("ascii")}}
-        response = self.claims.session.request("PATCH", self.claims._document_url(self.claims._pending_key(execution)),
-            params={"currentDocument.updateTime": document["updateTime"]}, json={"fields": fields}, timeout=20)
-        response.raise_for_status()  # Never overwrite a prior attempt.
-        staged = response.json()
+        staged = self.claims.replace_if_current(self.claims._pending_key(execution), document, fields)
+        if staged is None:  # Never overwrite a prior attempt or revoked draft.
+            raise PermissionError("Publication state changed before staging")
         try:
             self.authorization_check()
         except ConnectionRevoked:
@@ -211,12 +210,7 @@ class CloudPublicationStore:
             expires = int(self.clock()) + 7 * 86400
             fields["expires_at"] = {"timestampValue": _timestamp(expires)}
             fields["expires_unix"] = {"integerValue": str(expires)}
-        response = self.claims.session.request("PATCH", self.claims._document_url(self.claims._pending_key(execution)),
-            params={"currentDocument.updateTime": document["updateTime"]}, json={"fields": fields}, timeout=20)
-        if response.status_code in (404, 409, 412):
-            return None
-        response.raise_for_status()
-        return response.json()
+        return self.claims.replace_if_current(self.claims._pending_key(execution), document, fields)
 
 
 def _attempt(store: CloudPublicationStore, execution: str, document: dict, drive, draft: PublicationDraft,

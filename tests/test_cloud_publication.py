@@ -1,7 +1,6 @@
 """Encrypted, bounded continuation tests with no Google or model API calls."""
 
 import copy
-import hashlib
 import os
 import time
 import unittest
@@ -9,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from cryptography.fernet import Fernet
+from scribeflow.cloud_dedup import FirestoreJobClaims
 from scribeflow.cloud_publication import (CloudPublicationStore, DRAFT_TTL_SECONDS, CONNECTION_FIELD,
     pending_state, publish_with_checkpoint, resume_publication)
 from scribeflow.drive_mcp import DriveApprovalRequired
@@ -17,34 +17,29 @@ from scribeflow.drive_transcription import PublicationDraft
 from scribeflow.provenance import stamp_transcript
 
 
-class MemoryClaims:
+class MemoryClaims(FirestoreJobClaims):
     """Firestore CAS behavior for the actual store adapter."""
-    collection_url = "https://example.test/claims"
-
     def __init__(self):
         self.docs = {}
         self.version = 0
-        self.session = SimpleNamespace(request=Mock(side_effect=self.request))
-
-    @staticmethod
-    def _pending_key(execution):
-        return "draft_" + hashlib.sha256(execution.encode()).hexdigest()
-
-    def _document_url(self, key):
-        return self.collection_url + "/" + key
+        super().__init__("synthetic-project", SimpleNamespace(request=Mock(side_effect=self.request)))
 
     def read_pending(self, execution):
         return copy.deepcopy(self.docs.get(self._pending_key(execution)))
 
-    def request(self, method, url, *, params, json, timeout):
-        if method == "POST":
+    def request(self, method, url, *, params=None, json, timeout):
+        if method == "POST" and url == self.documents_url + ":commit":
+            write, = json["writes"]
+            key = write["update"]["name"].rsplit("/", 1)[1]
+            if key not in self.docs or self.docs[key]["updateTime"] != write["currentDocument"]["updateTime"]:
+                return self.response(400, {"error": {"status": "FAILED_PRECONDITION"}})
+            self.version += 1
+            self.docs[key] = {"updateTime": str(self.version), "fields": copy.deepcopy(write["update"]["fields"])}
+            return self.response(200, {"writeResults": [{"updateTime": str(self.version)}]})
+        elif method == "POST" and url == self.collection_url:
             key = params["documentId"]
             if key in self.docs:
                 return self.response(409)
-        elif method == "PATCH":
-            key = url.rsplit("/", 1)[1]
-            if key not in self.docs or self.docs[key]["updateTime"] != params["currentDocument.updateTime"]:
-                return self.response(412)
         else:
             raise AssertionError(method)
         self.version += 1
