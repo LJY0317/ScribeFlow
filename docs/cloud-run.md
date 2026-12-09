@@ -27,7 +27,7 @@ cd ~/ScribeFlow
 
 로컬 CLI도 동일한 Drive 전사 코드를 사용하며, 음성은 공식 Workspace CLI로 다운로드합니다. 직접 REST 및 rclone fallback은 없습니다. [README의 연결 방법](../README.md)을 참고하세요.
 
-**검증 상태:** 공식 Drive MCP 조회·검색·작은 파일 다운로드·TXT/MD 생성과 조건부 갱신, 공식 Workspace CLI를 통한 68,470,744바이트 음성 다운로드, GPT 전사 및 TXT 생성, 기존 전사문 재사용과 완료 상태 조회를 실제 환경에서 확인했습니다. 최신 운영 버전은 연결별 grant를 검사하며, ChatGPT의 기존 계정 연결·전사 이력 조회도 검증했습니다. 최신 Worker의 실제 재사용 전용 실행, 사용자 승인 복구, 실제 연결 해제 및 운영 복원은 아직 별도 확인이 필요합니다. 유료 전사를 단순 회귀 시험 때문에 반복하지 않습니다.
+**검증 상태:** 공식 Drive MCP 조회·검색·작은 파일 다운로드·TXT/MD 생성과 조건부 갱신, 공식 Workspace CLI 대용량 음성 다운로드, GPT 전사 및 TXT 생성과 완료 상태 조회를 실제 환경에서 확인했습니다. 최신 연결별 Worker에서 241,876,404바이트 녹음의 SHA-256을 확인하고 기존 전사문을 새 추론이나 Drive 쓰기 없이 재사용했습니다. 검증된 현재 Gateway·Worker 설정을 실제 재적용한 후 기존 OAuth 연결·전사 이력·작업 영수증과 동일한 IAM 구성을 확인했습니다. 사용자 승인 복구, 실제 연결 해제 및 삭제된 인프라 전체의 재해 복구는 별도 확인이 필요합니다. 유료 전사를 단순 회귀 시험 때문에 반복하지 않습니다.
 
 ### 원격 대용량 전송
 
@@ -134,7 +134,7 @@ Google Docs·Sheets·Slides 편집 및 파일 형식 변환은 기존 Google Dri
 
 ## 6. 사용 · 시험 · 운영
 
-- `transcribe_audio(file_id, keywords=None, prompt="", retry=False, language="auto", output_format="txt")`: Google Drive 음성 파일 ID **한 개**를 받아 전사 작업을 시작하며 OpenAI API 사용료가 발생합니다. 기본 TXT 외에 `output_format="md"`로 Markdown 한 개를 직접 저장할 수 있습니다. 필요한 경우 `keywords`에 최대 20개의 고유명사·전문용어를, `prompt`에 500자 이내의 짧은 녹음 맥락을 전달할 수 있습니다. 실제 발언을 지어내는 프롬프트를 제공하지 마세요. **동일 파일 ID의 실행 중 전사 요청**은 Firestore에 원자적으로 예약해 기존 Cloud Run 작업을 재사용합니다. 성공한 작업이 있어도 새 요청은 현재 Drive·Worker 모델을 다시 확인합니다. 실패한 작업의 재시도에는 `retry=True`를 명시해야 합니다. 원본 SHA-256이 일치하는 기존 TXT·MD는 [공통 모델 갱신 정책](../README.md#기존-전사문과-모델-갱신-정책-cli-mcp-공통)에 따라 재사용(`skipped_existing`)하거나 지원되는 상위 모델로 갱신(`upgraded`)합니다. 갱신은 기존 형식·ID·위치를 유지하고 유료 API 호출이 발생합니다. 단, 이전 시도가 실행 여부를 확인할 수 없는 상태로 끝난 경우에는 2시간의 안전 유예시간 후에만 명시적 재시도가 가능합니다. 재시도는 API 사용료가 추가로 발생할 수 있으므로 반드시 기존 작업을 먼저 확인하세요.
+- `transcribe_audio(file_id, keywords=None, prompt="", retry=False, language="auto", output_format="txt", model="", detail="plain", reuse_only=False)`: Google Drive 음성 파일 ID **한 개**를 받아 전사 작업을 시작합니다. 새 추론을 실행하면 선택 모델의 API 사용료가 발생할 수 있습니다. 기본 TXT 외에 `output_format="md"`로 Markdown 한 개를 직접 저장할 수 있습니다. 필요한 경우 `keywords`에 최대 20개의 고유명사·전문용어를, `prompt`에 500자 이내의 짧은 녹음 맥락을 전달할 수 있습니다. 실제 발언을 지어내는 프롬프트를 제공하지 마세요. **동일 파일 ID의 실행 중 전사 요청**은 Firestore에 원자적으로 예약해 기존 Cloud Run 작업을 재사용합니다. 성공한 작업이 있어도 새 요청은 현재 Drive·Worker 모델을 다시 확인합니다. 실패한 작업의 재시도에는 `retry=True`를 명시해야 합니다. 원본 SHA-256이 일치하는 기존 TXT·MD는 [공통 모델 갱신 정책](../README.md#기존-전사문과-모델-갱신-정책-cli-mcp-공통)에 따라 재사용(`skipped_existing`)하거나 지원되는 상위 모델로 갱신(`upgraded`)합니다. 갱신은 기존 형식·ID·위치를 유지하고 유료 API 호출이 발생합니다. 단, 이전 시도가 실행 여부를 확인할 수 없는 상태로 끝난 경우에는 2시간의 안전 유예시간 후에만 명시적 재시도가 가능합니다. 재시도는 API 사용료가 추가로 발생할 수 있으므로 반드시 기존 작업을 먼저 확인하세요.
 - `language` 옵션: 자동 감지(`auto`)가 기본값입니다. 한국어 등 입력 언어를 아는 경우에는 `ko`, `en`과 같은 힌트를 지정할 수 있습니다. 감지 실패 시 추가 재전사나 자동 재인코딩은 수행하지 않습니다. 큰 다중 오디오 트랙은 일부 트랙 유실을 막기 위해 명시적으로 중단합니다.
 - `retranscribe_audio(file_id, keywords=None, prompt="", language="auto", transcript_file_id="", output_format="txt")`: 선택한 녹음을 다시 전사해 기존 전사문을 교체합니다. `output_format="md"`면 Markdown을 대상으로 합니다. 다른 폴더로 이동한 전사문은 `transcript_file_id`에 해당 Drive 파일 ID를 명시할 수 있습니다. 전사문 말꼬리의 원본 SHA-256이 현재 오디오와 일치해야 유료 전사를 시작하며, 기존 파일 ID 및 현재 폴더는 유지됩니다. 생략 시 원본 폴더의 동명 전사문을 우선 확인합니다. 이전 내용은 [Drive 버전 보관 정책](https://developers.google.com/workspace/drive/api/guides/manage-revisions)의 적용을 받습니다. 원격 MCP는 현재 연결된 Google 계정의 권한으로 직접 갱신합니다.
 - 원본 폴더에 선택 형식의 동명 전사문이 없으면 Drive에서 이름과 원본 SHA-256이 일치하는 후보 한 개만 갱신합니다. 여러 후보 또는 이름이 바뀐 파일은 `transcript_file_id`로 지정하세요. 원격 MCP에서는 원본 폴더에 접근할 수 없어도 원본을 다운로드하고 지정한 전사문을 편집할 수 있으면 재전사 가능합니다.
@@ -189,11 +189,25 @@ bash scripts/update-cloud-run.sh
 python3 scripts/cloud-run-resources.py rollout-plan
 \`\`\`
 
-이 명령은 현재 설정을 조회할 뿐 실제 롤백, GHCR 이미지의 계속 사용 가능 여부 또는 원자적 전환을 검증하지 않습니다. 순차 이미지 업데이트는 서로 호환되는 릴리스에만 사용하고 그동안 새 전사를 요청하거나 수동 실행하지 마세요. 호환되지 않는 Worker 프로토콜은 구형 호환 기능을 추가하지 않고 아래의 검토된 단방향 교체로 전환합니다. 전체 릴리스 제한을 해제하지 않아도 이미 검증된 단일 계정 운영의 호환 이미지 변경은 관리자가 정확한 이전·신규 불변 이미지와 성공한 CI를 검토해 승인한 경우에만 `update-cloud-run.sh --primary-update`로 실행할 수 있습니다. 일반 설치·업데이트의 릴리스 제한은 유지합니다. OAuth 전환은 일반 이미지 업데이트와 별개입니다. OAuth 클라이언트 ID와 서버 주소별로 저장 키·JWT·암호화 키·승인 상태 키를 분리합니다. 다른 클라이언트 또는 서버 주소의 인증은 재사용하지 않습니다. 같은 클라이언트·주소·시드라면 서버 재시작 후에도 동일한 저장 영역을 사용합니다. 기존 Firestore 컬렉션과 TTL 설정은 유지됩니다. 인증이 유효한 저장 기록과 중복 비용 방지 영수증은 임의로 삭제하지 않습니다. 허용 계정·OAuth·환경변수·Secret 참조·IAM·리전·CPU·메모리 설정은 그대로 유지합니다. 여러 리전에 Gateway가 있다면 `SCRIBEFLOW_REGION`으로 기존 대상 하나를 선택하세요. 이미 전사 중인 작업은 완료 후 업데이트하는 편이 좋습니다. GitHub Actions에서 새 이미지 게시가 성공한 뒤 실행합니다. 새 배포 검증 전에는 이전 이미지를 보존합니다. 검증된 전환 후에는 현재 Gateway·Worker의 구성과 불변 이미지 참조를 비공개 복구 기준으로 보존하고, 참조되지 않는 구형 리비전·인증 비밀을 정리합니다. 실제 복구 시험이 끝나기 전에는 복구 성공을 보장하지 않습니다.
+이 명령은 현재 설정을 조회할 뿐 실제 롤백, GHCR 이미지의 계속 사용 가능 여부 또는 원자적 전환을 검증하지 않습니다. 순차 이미지 업데이트는 서로 호환되는 릴리스에만 사용하고 그동안 새 전사를 요청하거나 수동 실행하지 마세요. 호환되지 않는 Worker 프로토콜은 구형 호환 기능을 추가하지 않고 아래의 검토된 단방향 교체로 전환합니다. 전체 릴리스 제한을 해제하지 않아도 이미 검증된 단일 계정 운영의 호환 이미지 변경은 관리자가 정확한 이전·신규 불변 이미지와 성공한 CI를 검토해 승인한 경우에만 `update-cloud-run.sh --primary-update`로 실행할 수 있습니다. 일반 설치·업데이트의 릴리스 제한은 유지합니다. OAuth 전환은 일반 이미지 업데이트와 별개입니다. OAuth 클라이언트 ID와 서버 주소별로 저장 키·JWT·암호화 키·승인 상태 키를 분리합니다. 다른 클라이언트 또는 서버 주소의 인증은 재사용하지 않습니다. 같은 클라이언트·주소·시드라면 서버 재시작 후에도 동일한 저장 영역을 사용합니다. 기존 Firestore 컬렉션과 TTL 설정은 유지됩니다. 인증이 유효한 저장 기록과 중복 비용 방지 영수증은 임의로 삭제하지 않습니다. 허용 계정·OAuth·환경변수·Secret 참조·IAM·리전·CPU·메모리 설정은 그대로 유지합니다. 여러 리전에 Gateway가 있다면 `SCRIBEFLOW_REGION`으로 기존 대상 하나를 선택하세요. 이미 전사 중인 작업은 완료 후 업데이트하는 편이 좋습니다. GitHub Actions에서 새 이미지 게시가 성공한 뒤 실행합니다. 새 배포 검증 전에는 이전 이미지를 보존합니다. 검증된 전환 후에는 현재 Gateway·Worker의 구성과 불변 이미지 참조를 비공개 복구 기준으로 보존하고, 참조되지 않는 구형 리비전·인증 비밀을 정리합니다. 현재 구성의 재적용 검증과 삭제된 인프라 전체의 재해 복구는 구분합니다.
 
 **설정 변경:** Cloud Run 콘솔 또는 해당 `gcloud run services/jobs update` 옵션을 이용해 필요한 설정만 변경합니다. 최초 설치용 스크립트의 `--reconfigure`는 설치 중단 후 복구나 의도적인 재구성에만 사용합니다.
 
 **배포 후 확인:** `bash scripts/update-cloud-run.sh --dry-run`으로 현재 두 이미지의 일치를 확인할 수 있습니다. 활성 리전, 저장소·버킷·TTL, 로그 보관 상태는 아래 [저비용 운영 구성](#저비용-운영-구성)을 참고하세요. 배포 자체는 OpenAI 전사 API를 호출하지 않습니다. 실제 음성을 전사하는 품질 검증에는 별도 API 사용료가 발생합니다.
+
+### 현재 운영 설정 복구
+
+검증된 불변 이미지와 현재 Gateway·Worker의 `gcloud run services/jobs describe --format=export` 결과를 비공개 디렉터리(권한 700, 파일 600)에 보관합니다. 실제 자격 증명 값은 내보내거나 Git에 기록하지 않습니다. 기존 프로젝트, 리전, 리소스 이름, 서비스 계정, Secret 참조 및 IAM을 유지하며, 현재 이미지가 레지스트리에 남아 있는지 확인합니다. 구형 인증·Worker 프로토콜로 되돌리지 않습니다.
+
+기존 자원의 설정 복구는 다음 공식 명령을 사용합니다. `BASE`는 확인된 현재 복구 설정 디렉터리, 나머지 변수는 실제 기존 배포의 프로젝트와 리전입니다. 활성 또는 완료 여부가 불명확한 실행이 없음을 먼저 확인하고, 복구 과정에서는 새 전사를 시작하지 않습니다.
+
+```bash
+gcloud run services replace "$BASE/gateway.yaml" --project="$GCP_PROJECT" --region="$GATEWAY_REGION" --dry-run
+gcloud run jobs replace "$BASE/worker.yaml" --project="$GCP_PROJECT" --region="$WORKER_REGION"
+gcloud run services replace "$BASE/gateway.yaml" --project="$GCP_PROJECT" --region="$GATEWAY_REGION"
+```
+
+실제 재적용 후 두 리소스의 설정과 IAM, 현재 이미지·트래픽·Worker 준비 상태, 인증된 계정·이력·기존 영수증, OAuth discovery와 익명 요청 거부를 확인합니다. 이 절차는 기존 인프라에 대한 설정 복구이며, 프로젝트·DB·비밀·CLI 프로필이 삭제된 상태에서의 완전 복구를 보장하지 않습니다. 비밀 회전, 계정 초기화, 데이터 삭제나 유료 전사는 복구 점검에 포함하지 않습니다.
 
 ### 배포 검증 후 정리
 
