@@ -170,7 +170,7 @@ scribeflow evaluate 기준.txt 기존.txt 개선.txt --keyword '하나손해보�
 uv run --locked --extra cloud --python 3.11 python -m unittest discover -s tests -v
 ```
 
-현재 별도의 웹 UI, 화자 자동 식별 또는 AI 요약 모델은 포함하지 않습니다.
+별도의 웹 UI, 화자의 실제 신원 식별 또는 AI 요약 모델은 포함하지 않습니다. 등록된 지원 모델의 화자 구분·단어별 시간 정보는 실험적 옵션이며, 필요할 때만 선택합니다.
 
 ### 원격 전사 (선택 기능)
 
@@ -184,7 +184,7 @@ Google Cloud 프로젝트·결제·Secret Manager·OAuth 설정을 별도로 필
 
 **원격 사용:** [클라우드·OAuth·Google 프로젝트·API 키 제거 가이드](docs/cloud-run.md#완전-제거)를 참고하세요. GitHub 저장소·사용자 원본 음성·완성된 TXT는 명시적으로 삭제하지 않는 한 보존합니다.
 
-**로컬 CLI:** 패키지 설치 방식이라면 다음 순서로 제거합니다.
+**로컬 CLI:** Google Drive 연결까지 완전히 해제하는 경우에는 [전체 계정 연결 해제와 로컬 인증 정리](docs/cloud-run.md#완전-제거)를 먼저 참고하세요. 다른 호스트가 공유하는 Google 권한을 임의로 철회하지 마세요. 패키지 설치 방식이라면 전사 종료 후 다음 순서로 제거합니다.
 
 ```bash
 scribeflow auth remove   # macOS 키체인에 저장한 ScribeFlow 전용 키만 제거
@@ -193,4 +193,4 @@ uv tool uninstall scribeflow
 
 소스 폴더에서 사용했다면 전사가 끝난 뒤 해당 폴더 전체(`.venv/`, `.scribeflow/`, `dist/` 포함)를 휴지통으로 보내면 됩니다. 구형 macOS 캐시 `~/Library/Caches/ScribeFlow/` 및 패키지 설치 캐시는 별도 확인하세요.
 
-`SCRIBEFLOW_CACHE_DIR`을 별도 지정했다면 그 경로도 확인하세요. 공용 `uv` 다운로드 캐시, `rclone` 인증 설정, FFmpeg, Python 등은 다른 프로그램에서도 사용하므로 제거 스크립트가 건드리지 않습니다. 원본 음성과 완성된 TXT는 사용자 폴더나 Google Drive에 그대로 남습니다.
+`SCRIBEFLOW_CACHE_DIR`을 별도 지정했다면 그 경로도 확인하세요. 공용 `uv` 다운로드 캐시, `rclone` 인증 설정, FFmpeg, Python 등은 다른 프로그램에서도 사용하므로 제거 스크립트가 건드리지 않습니다. 원본 음성과 완성된 TXT·Markdown은 사용자 폴더나 Google Drive에 그대로 남습니다.

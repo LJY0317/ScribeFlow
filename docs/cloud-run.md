@@ -257,7 +257,7 @@ bash scripts/audit-cloud-storage.sh
 
 **보안 검사 운영 검증 주의:** Model Armor 통합에서 정상적인 `download_file_content`도 실패할 수 있습니다. 관리형 검사 설정 자체가 적용되었다는 사실만으로 전사 시스템이 동작하거나 정책 준수가 완료됐다고 표시하지 않습니다. 검사·차단의 설정과 실제 오류를 구분합니다. 실패한 다운로드를 파일 부재로 해석하지 않으며, 다른 접근 경로나 유료 전사로 자동 재시도하지 않습니다. 이력의 `page_verification=incomplete`와 `read_failure_reasons`는 현재 페이지의 검증 실패를 표시합니다. `provider_internal_error`는 SDK가 전달한 JSON-RPC 내부 오류(-32603)를 의미하며, 필터에 의한 차단인지 서버 내부 장애인지를 단독으로 증명하지 않습니다. 원문·인증 정보·공급자 오류 본문은 결과나 진단 기록에 포함하지 않습니다. `read_file_content`는 파일의 자연어 표현으로 원문 바이트의 완전한 일치를 보장하지 않으므로 지문·본문 해시·쓰기 검증을 위한 대체 경로가 아닙니다. 정상 읽기가 실패하면 프로젝트의 공식 보안 설정과 공급자 오류를 확인하고 해결하기 전에는 최종 배포를 보류합니다. 단순한 검사 전용 설정만으로 차단 동작이나 전체 검사 성공을 증명할 수 없습니다.
 
-**사용량 검증:** [Drive MCP 쿼터](https://developers.google.com/workspace/drive/api/guides/quotas)의 일일 한도는 Standard 등급에서 프로젝트당 5,000회이며, Drive MCP 도구 호출은 각각 한 요청으로 집계됩니다. Workspace Dashboard는 전체 프로젝트 등급과 과거 사용량을 확인하는 곳이며, Drive MCP 일일 한도는 별도의 Quotas & System Limits 페이지에서도 확인해야 합니다. 실제 등급을 확인하지 않은 상태에서 Scaled 등급 가입이나 유료 할당량 증설을 실행하지 않습니다.
+**사용량 검증:** [Drive MCP 쿼터](https://developers.google.com/workspace/drive/api/guides/quotas)의 일일 한도는 Standard 등급에서 프로젝트당 5,000회이며, Drive MCP 도구 호출은 각각 한 요청으로 집계됩니다. Workspace Dashboard는 전체 프로젝트 등급과 과거 사용량을 확인하는 곳이며, Drive MCP 일일 한도는 별도의 Quotas & System Limits 페이지에서도 확인해야 합니다. 콘솔 외에 공식 Cloud Monitoring의 `consumer_quota` 리소스와 `serviceruntime.googleapis.com/quota/limit`, `serviceruntime.googleapis.com/quota/rate/net_usage` 지표로 프로젝트의 실효 한도와 관측 사용량을 확인할 수 있습니다. Drive MCP의 `drivemcp.googleapis.com/daily_free_requests`를 기준으로 확인하고, 데이터가 없는 날짜를 0회로 단정하지 않습니다. 등급 표시와 과금 설정은 별도로 구분합니다. 실제로 더 높은 한도가 필요한 경우에만 Scaled 등급을 검토합니다.
 
 **연결 해제와 데이터 보호:** [Workspace AI Tools Addendum](https://workspace.google.com/terms/ai-tools/) 및 [Google OAuth 정책](https://developers.google.com/identity/protocols/oauth2/policies)에 따라 연결 해제·권한 철회 시 저장된 사용자 데이터와 인증 정보를 제거해야 합니다. TTL만으로는 이 요건을 충족하지 못합니다. 하나의 호스트만 연결 해제할 때에는 다른 호스트와 공유되는 Google 권한을 임의로 철회하지 않습니다. 모든 호스트에서 연결을 해제하는 단일 계정 전용 서버는 아래 계정 초기화 명령을 사용합니다. 호스트별 철회는 항상 적용하며, Google 권한 철회의 비동기 자동 감지와 전체 관련 데이터 제거는 미완료입니다. Google의 OAuth 권한 철회는 같은 프로젝트의 다른 OAuth 클라이언트에도 영향을 줄 수 있으므로 운영 중인 계정에서 임의로 로그아웃·철회 시험을 하지 않습니다. 기존 연결과 새 연결의 저장 영역은 분리하며, 구형 기록은 안전한 전환 후 별도로 제거합니다.
 
@@ -282,7 +282,7 @@ python3 scripts/cloud-run-resources.py disconnect-all
 python3 scripts/cloud-run-resources.py disconnect-all --apply --google-grant-revoked
 ```
 
-앱 전용 Firestore의 모든 문서와 완료 실행 기록, 전용 CLI 버킷의 모든 객체 버전을 지우고 Gateway는 비공개로 둡니다. 버킷·DB·설치 설정과 Drive 원본·전사문은 유지합니다. 전용 단일 계정 프로젝트에만 사용하며, 원본 권한 재승인과 native CLI 로그인 후 다시 연결합니다. 실제 Google 권한 철회는 사용자 조치입니다. Cloud Logging 등 플랫폼 보존 정책은 별도로 적용됩니다.
+앱 전용 Firestore의 모든 문서와 완료 실행 기록, 전용 CLI 버킷의 모든 객체 버전을 지우고 Gateway는 비공개로 둡니다. 버킷·DB·설치 설정과 Drive 원본·전사문은 유지합니다. 전용 단일 계정 프로젝트에만 사용하며, 원본 권한 재승인과 native CLI 로그인 후 다시 연결합니다. 실제 Google 권한 철회는 사용자 조치입니다. Cloud Logging 등 플랫폼 보존 정책은 별도로 적용됩니다. 로컬 CLI를 함께 사용했다면 아래 완전 제거 항목의 로컬 인증 정리도 수행하되, 서버와 패키지를 계속 사용할 경우 삭제하지 않아도 됩니다.
 
 **만료 정책 설정 확인:** 새 설치는 기본 TTL을 구성합니다. 기존 배포에서 TTL을 설정해야 할 경우 `python3 scripts/cloud-run-resources.py retention`을 실행하세요. 작업 실행 로그와 이미지 정리는 앞의 배포 검증 후 정리 절차를 따릅니다.
 
@@ -320,6 +320,6 @@ python3 scripts/cloud-run-resources.py disconnect-all --apply --google-grant-rev
 4. **Secret Manager**: 전사 API 키를 저장한 Secret은 *ScribeFlow 전용이고 더 이상 필요하지 않은 경우에만* 수동으로 삭제합니다. 다른 서비스가 사용하는 기존 비밀이면 유지합니다. **OpenAI API 키도** 다른 용도가 없다면 [OpenAI 대시보드](https://platform.openai.com/api-keys)에서 별도로 폐기합니다. rclone 인증 설정도 다른 프로그램에서 사용한다면 유지합니다.
 5. **과금·잔여 리소스**: [예산 알림](https://console.cloud.google.com/billing/budgets), Cloud Build 스테이징 스토리지, Cloud Logging 및 기타 Google Cloud 자원을 검토합니다. 공용 결제 계정·공용 Cloud Shell 설정은 자동 삭제하지 않습니다.
 6. **Google Cloud 프로젝트 자체 폐기(선택):** 이 프로젝트에 ScribeFlow 외의 데이터나 서비스가 없다는 것을 확인한 뒤 [리소스 관리자](https://console.cloud.google.com/cloud-resource-manager)에서 **해당 프로젝트를 종료**하면 남은 프로젝트 소유 자원도 정리할 수 있습니다. 프로젝트 삭제는 광범위하게 파괴적이므로 앱 제거 스크립트가 자동 수행하지 않습니다. Google Cloud 결제 계정과 OpenAI 계정은 별도입니다.
-7. **로컬 설치물**: 실행 중인 전사가 없을 때 `scribeflow auth remove`(macOS 전용), `uv tool uninstall scribeflow`, 소스 체크아웃·전용 캐시를 제거합니다. 공용 `rclone.conf`, uv 캐시, FFmpeg·Python과 **사용자 원본 오디오 및 완성된 TXT**는 자동 삭제하지 않습니다.
+7. **로컬 인증 및 설치물**: 모든 연결을 해제하고 실제로 Google 권한을 철회할 때에는 ScribeFlow 전용 OAuth 인증 파일(기본 `~/.config/scribeflow/oauth/authorized-user.json`)과 전용 native CLI 프로필(기본 `~/.config/scribeflow/gwscli-home`)을 함께 정리합니다. 공식 `gwscli auth logout`은 토큰 철회도 수행하므로 다른 호스트가 같은 권한을 사용하지 않는지 먼저 확인하고, 해당 전용 HOME과 XDG_CONFIG_HOME에서만 실행합니다. `SCRIBEFLOW_DRIVE_CREDENTIALS`, `SCRIBEFLOW_GWSCLI_HOME`, `SCRIBEFLOW_CACHE_DIR`를 별도 설정했다면 실제 앱 소유 경로를 확인하세요. 철회된 토큰 기록을 앱 백업에 남기지 않습니다. 설치물까지 제거하는 경우 실행 중인 전사가 없을 때 `scribeflow auth remove`(macOS 전용), `uv tool uninstall scribeflow`, 소스 체크아웃·전용 캐시를 정리합니다. 공용 인증과 도구, **사용자 원본 오디오 및 완성된 TXT·Markdown**은 자동 삭제하지 않습니다.
 
 포트폴리오로 보존하려면 **GitHub의 공개 소스 저장소는 그대로 두세요.** GitHub 저장소는 Cloud Run 인스턴스·로컬 설치와 별개입니다.
