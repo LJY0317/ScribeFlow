@@ -1,41 +1,6 @@
 {
   "production_ready": false,
   "blockers": [
-    "Long-term host OAuth refresh",
-    "Live approval recovery; additional-account enrollment deferred",
-    "Automatic Google grant revocation detection and individual-host data purge; explicit full-account reset available",
-    "Restore of current baseline not exercised"
-  ],
-  "primary_verification": {
-    "image": "ghcr.io/ljy0317/scribeflow@sha256:a41f0771b88639615bfa90e0027ce7fd28987ef797e944b74f85a6b144793f83",
-    "ci_run": 48015402950,
-    "scope": "Current compatible primary; live account and earlier result readback; short Gemini inference verified on previous image.",
-    "verified": [
-      "Live ChatGPT account connection",
-      "68 MB production download and existing TXT reuse",
-      "Production operation status and terminal result",
-      "Explicit full-account reset procedure: mock execution and live read-only preview",
-      "One current deployment and private current-configuration recovery baseline; obsolete revision and secret removed",
-      "Live Gemini plain transcription of a 120-second excerpt; independent TXT readback",
-      "Refreshed ChatGPT tool model selection"
-    ]
-  },
-  "compatible_primary_deployment": {
-    "from_image": "ghcr.io/ljy0317/scribeflow@sha256:ad2469980eece600c79a607ca4ddea2bd1896934785d57b8dfe903b3e837ed3c",
-    "to_image": "ghcr.io/ljy0317/scribeflow@sha256:a41f0771b88639615bfa90e0027ce7fd28987ef797e944b74f85a6b144793f83",
-    "ci_run": 48015402950,
-    "scope": "User-requested compatible primary update: shared optional transcription settings and conservative Gemini chunking; unchanged OAuth and default GPT",
-    "revision": "scribeflow-mcp-00021-c8j",
-    "verified": [
-      "CI tests and image publication",
-      "Gateway serving 100% traffic",
-      "Worker image updated to same immutable reference",
-      "Existing ChatGPT profile and earlier Gemini result receipt readback"
-    ],
-    "pending": [
-      "Host tool schema refresh for detail",
-      "Live optional speaker and word timing validation",
-      "Full-length Gemini stability and actual credit application"
-    ]
-  }
+    "A deployment-specific release review is required. Use a private review file; never commit operational approvals or account data."
+  ]
 }

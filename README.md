@@ -15,7 +15,7 @@ ChatGPT 원격 전사가 목표라면 **[처음부터 배포하고, 나중에 �
 
 **동작 구조:** ChatGPT·Claude·Gemini 등 Remote MCP 호스트 → Google OAuth가 적용된 Cloud Run MCP 서버 → 요청당 실행되는 Cloud Run Job → 공식 Google Drive MCP 및 gwscli로 원본·기존 전사문 확인 → 필요한 경우 선택한 음성인식 모델 → 공식 Drive MCP로 TXT 또는 Markdown 저장·갱신. 서버는 유휴 상태에서 0개 인스턴스로 축소됩니다. 로컬 CLI의 Drive 전사도 같은 파일 ID 기반 처리 코드와 모델 갱신 정책을 사용합니다.
 
-원격 서비스의 OAuth 연결과 전사 이력 조회를 실제 ChatGPT 호스트에서 검증했습니다. 다른 호스트나 모바일 앱에서 연결이 자동 승계되는지는 환경별로 확인해야 합니다.
+원격 서비스의 OAuth 연결과 전사 이력 조회, 대용량 원본 다운로드 및 재사용 전용 작업을 실제 ChatGPT 호스트에서 검증했습니다. 다른 호스트나 모바일 앱에서 연결이 자동 승계되는지는 환경별로 확인해야 합니다.
 
 ## 로컬 CLI 설치 (선택)
 

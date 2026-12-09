@@ -27,7 +27,7 @@ cd ~/ScribeFlow
 
 로컬 CLI도 동일한 Drive 전사 코드를 사용하며, 음성은 공식 Workspace CLI로 다운로드합니다. 직접 REST 및 rclone fallback은 없습니다. [README의 연결 방법](../README.md)을 참고하세요.
 
-**검증 상태:** 공식 Drive MCP 조회·검색·작은 파일 다운로드·TXT/MD 생성과 조건부 갱신, 공식 Workspace CLI 대용량 음성 다운로드, GPT 전사 및 TXT 생성과 완료 상태 조회를 실제 환경에서 확인했습니다. 최신 연결별 Worker에서 241,876,404바이트 녹음의 SHA-256을 확인하고 기존 전사문을 새 추론이나 Drive 쓰기 없이 재사용했습니다. 검증된 현재 Gateway·Worker 설정을 실제 재적용한 후 기존 OAuth 연결·전사 이력·작업 영수증과 동일한 IAM 구성을 확인했습니다. 사용자 승인 복구, 실제 연결 해제 및 삭제된 인프라 전체의 재해 복구는 별도 확인이 필요합니다. 유료 전사를 단순 회귀 시험 때문에 반복하지 않습니다.
+**검증 상태:** 공식 Drive MCP 조회·검색·작은 파일 다운로드·TXT/MD 생성과 조건부 갱신, 공식 Workspace CLI 대용량 음성 다운로드, GPT 전사 및 TXT 생성과 완료 상태 조회를 실제 환경에서 확인했습니다. 최신 연결별 Worker에서 241,876,404바이트 녹음의 SHA-256을 확인하고 기존 전사문을 새 추론이나 Drive 쓰기 없이 재사용했습니다. 연결별 초안 보호와 공식 Firestore 조건부 commit API는 에뮬레이터에서 검증했고, 실제 운영의 작업 예약 및 재사용 전용 실행도 확인했습니다. 검증된 현재 Gateway·Worker 설정을 실제 재적용한 후 기존 OAuth 연결·전사 이력·작업 영수증과 동일한 IAM 구성을 확인했습니다. 사용자 승인 복구, 실제 연결 해제 및 삭제된 인프라 전체의 재해 복구는 별도 확인이 필요합니다. 유료 전사를 단순 회귀 시험 때문에 반복하지 않습니다.
 
 ### 원격 대용량 전송
 
@@ -169,19 +169,23 @@ ID는 `https://drive.google.com/file/d/FILE_ID/view`에서 확인합니다. MCP 
 
 **전사 품질 회귀 기준:** OpenAI 전사의 자동 분할은 요청당 25,000,000바이트 한도에 따라 결정합니다. Gemini는 모델 및 세부 옵션에 맞는 별도 제한을 적용합니다. 24,000,000바이트 분할 목표, 무음 우선, 연속 발화의 기본 3초 겹침, 무재인코딩 스트림 복사, 인식된 본문과 원본 기준 시간 표시를 유지합니다. 분할된 음성 데이터와 원본이 동일해도 ASR 경계 인식 오류가 완전히 사라진다고 보장하지 않습니다. 통합 테스트는 실제 용량의 합성 음성과 FFmpeg를 사용하며 Drive 통신·OpenAI 응답만 모사합니다. 원격 원본 허용 용량은 실제 임시 디스크 여유 공간을 기준으로 판단합니다. Worker는 10 GiB 임시 디스크와 /scratch 마운트, SCRIBEFLOW_SCRATCH_DIR=/scratch를 사용합니다. 일반 이미지 업데이트 스크립트는 기존 설정을 보존하므로 자동으로 디스크를 추가하지 않습니다. 새 설치나 명시적 재구성에는 해당 리전에서 지원되는 디스크 설정을 확인한 후 다음 Cloud Run Job 옵션을 함께 적용합니다: \`--add-volume=name=scratch,type=ephemeral-disk,size=10Gi --add-volume-mount=volume=scratch,mount-path=/scratch --update-env-vars=SCRIBEFLOW_SCRATCH_DIR=/scratch\`. 실제 계정별 CLI 승인 및 다운로드 검증은 디스크 설정과 별도로 수행합니다.
 
-**운영 배포 제한:** `scripts/cloud-release-status.json`에 미검증 조건이 남아 있으면 설치 및 운영 업데이트 스크립트는 실행을 거부합니다. 읽기 전용 `--dry-run`과 검증용 CI는 계속 사용할 수 있습니다. 실제 원격 전송, 승인·저장 복구, 연결 해제 시 데이터 제거 및 롤백 검증을 완료한 뒤에만 릴리스 상태를 변경합니다. 이 제한은 제공된 스크립트에 대한 안전장치이며 Cloud IAM 자체의 배포 제한은 아닙니다.
+**운영 배포 제한:** 저장소의 `scripts/cloud-release-status.json`은 기본적으로 닫힌 배포 안전장치입니다. 실제 운영 검증 결과와 정확한 이전·신규 불변 이미지, 승인 정보는 저장소 밖의 비공개 JSON 파일(권한 600)에 기록하고, `SCRIBEFLOW_RELEASE_STATUS`에 해당 파일 경로를 명시합니다. 선택한 파일이 없거나 잘못된 경우에도 배포를 차단합니다. 계정 정보·운영 승인 기록을 Git에 커밋하지 마세요. 읽기 전용 `--dry-run`과 CI는 계속 사용할 수 있습니다. 이 제한은 제공된 스크립트에 대한 안전장치이며 Cloud IAM 자체의 배포 제한은 아닙니다.
 
-**기존 배포 업데이트:** 새 Cloud Shell이나 로컬 체크아웃에서도 기존 OAuth Client ID, 이메일, Worker 리전, OpenAI API 주소·모델 또는 Secret 이름을 다시 설정할 필요가 없습니다. GitHub에서 최신 소스를 받고 Google Cloud 프로젝트만 지정하세요.
+**기존 배포 업데이트:** 새 Cloud Shell이나 로컬 체크아웃에서도 기존 OAuth Client ID, 이메일, Worker 리전, API 주소·모델 또는 Secret 이름을 다시 설정할 필요가 없습니다. GitHub의 `main`에 반영된 커밋은 테스트와 컨테이너 검증을 모두 통과한 뒤 커밋 SHA 태그로 GHCR에 게시됩니다. CI는 실제 Cloud Run 배포를 하지 않습니다. 기존 배포에 적용하기 전에는 정확한 이미지 다이제스트와 현재 설정, 활성 작업 및 승인 기록을 확인하세요.
 
 ```bash
 cd ~/ScribeFlow
 git switch main
 git pull --ff-only
-gh workflow run tests.yml --ref main  # 이미지 게시 완료 후 아래 실행
 export GCP_PROJECT='YOUR_EXISTING_PROJECT_ID'
-bash scripts/update-cloud-run.sh --dry-run  # 선택: 기존 대상과 새 이미지 확인
-bash scripts/update-cloud-run.sh
+export SCRIBEFLOW_IMAGE='ghcr.io/OWNER/scribeflow@sha256:REVIEWED_DIGEST'
+export SCRIBEFLOW_RELEASE_STATUS="$HOME/.config/scribeflow/cloud-release-status.json"
+bash scripts/update-cloud-run.sh --dry-run
+# 검토된 호환 업데이트에 한해:
+bash scripts/update-cloud-run.sh --primary-update
 ```
+
+완전한 릴리스 승인이 없으면 일반 설치 및 무조건 업데이트는 계속 차단됩니다. 호환되지 않는 변경은 별도 검토를 거친 단방향 교체만 허용하며, 미검증 상태에서 기존 이미지로 임의 복귀하지 않습니다.
 
 일반 업데이트는 기존 Gateway를 조회하여 현재 연결된 Worker 리전과 Job 이름을 확인하고, 두 리소스의 이미지만 변경합니다. 실제 변경 전에는 한 개의 준비된 Gateway 리비전에 트래픽 100%가 연결되어 있고 별도의 태그 경로가 없으며, Worker 이미지가 일치하고 정상 준비 상태이고 실행 중이거나 완료 여부가 불명확한 작업이 없는지 확인합니다. 조회 실패나 불일치가 있으면 업데이트를 중단합니다. 이전 버전의 정확한 Gateway 리비전·해시와 Worker 이미지 참조를 별도로 읽기 전용 확인할 수 있습니다.
 
@@ -257,7 +261,7 @@ bash scripts/audit-cloud-storage.sh
 
 **호환되지 않는 작업 프로토콜 변경:** 이전 프로토콜을 유지하는 전환 모드는 두지 않습니다. 전체 CI와 불변 이미지, 현재 구성 및 활성/미확인 실행 부재를 검증하고, 정확한 이미지 쌍과 성공한 CI를 `strict_cutover_review`에 기록합니다. `update-cloud-run.sh --strict-cutover`는 기존 배포에서 Worker를 먼저 교체한 후 Gateway를 교체합니다. 순차 업데이트 중 새 전사를 요청하면 이전 형식은 유료 호출 전에 실패할 수 있으므로 전환 중 새 작업 요청을 피합니다. 실패 시 실제 배포 상태를 확인하고 새 프로토콜 기준으로 복구하며, 보호 기능을 제거하는 구형 Worker 롤백은 하지 않습니다. 검증된 운영 구성·이미지를 보존하고 사용하지 않는 이전 리비전 및 생성물을 정리합니다. 작업 영수증, 기존 전사문, 중복 과금 방지 기록은 프로토콜 호환 코드와 구분해 보존합니다.
 
-**연결별 출판 초안 보호 (최신 개발 후보):** 새 출판 초안과 승인 재개는 원래 연결의 해시 식별값에 묶이며 동일 Google 계정의 다른 연결에서도 초안의 복호화·승인 재개를 허용하지 않습니다. 기존 작업 봉투와 동일한 grant 확인을 초안 저장 전후, 복호화 전, Drive 호출 전에 적용합니다. 해당 grant의 철회가 확정되면 기존 Firestore 컬렉션에서 연결 해시로 최대 100개의 임시 기록을 조회하고 버전 조건부 갱신으로 암호화된 초안 및 연결 식별값을 제거합니다. 중복 비용 방지에 필요한 최소 작업 기록은 원래 만료 시각까지 유지하며 `publication_revoked` 상태에서는 자동 또는 명시적 작업 재시작도 차단합니다. 정리 실패는 권한 철회를 취소하지 않으며 접근은 계속 거부되고 남은 암호화 초안은 기존 24시간 만료 정책으로 처리됩니다. 완료 영수증·다른 연결·Drive 사용자 파일은 건드리지 않습니다. 이전 연결 정보 없는 초안과 승인 상태의 호환이나 복구는 지원하지 않고 기존 만료 정책을 따릅니다. 이미 외부로 발송된 쓰기는 취소할 수 없으며 호스트에 전달된 암호화 승인 상태를 원격에서 직접 지울 수 없습니다. 실제 연결 철회 및 사용자 승인 복구는 별도 검증 대상입니다.
+**연결별 전사 초안 보호:** 새 출판 초안과 승인 재개는 원래 연결의 해시 식별값에 묶이며 동일 Google 계정의 다른 연결에서도 초안의 복호화·승인 재개를 허용하지 않습니다. 기존 작업 봉투와 동일한 grant 확인을 초안 저장 전후, 복호화 전, Drive 호출 전에 적용합니다. 해당 grant의 철회가 확정되면 기존 Firestore 컬렉션에서 연결 해시로 최대 100개의 임시 기록을 조회하고 버전 조건부 갱신으로 암호화된 초안 및 연결 식별값을 제거합니다. 중복 비용 방지에 필요한 최소 작업 기록은 원래 만료 시각까지 유지하며 `publication_revoked` 상태에서는 자동 또는 명시적 작업 재시작도 차단합니다. 정리 실패는 권한 철회를 취소하지 않으며 접근은 계속 거부되고 남은 암호화 초안은 기존 24시간 만료 정책으로 처리됩니다. 완료 영수증·다른 연결·Drive 사용자 파일은 건드리지 않습니다. 이전 연결 정보 없는 초안과 승인 상태의 호환이나 복구는 지원하지 않고 기존 만료 정책을 따릅니다. 이미 외부로 발송된 쓰기는 취소할 수 없으며 호스트에 전달된 암호화 승인 상태를 원격에서 직접 지울 수 없습니다. 실제 연결 철회 및 사용자 승인 복구는 별도 검증 대상입니다.
 
 **Google 자체 권한 철회 신호:** [Cross-Account Protection (RISC)](https://developers.google.com/identity/protocols/risc)는 서비스 약관 동의, RISC API 및 이벤트 스트림 구성이 별도로 필요하고 Workspace 계정에는 이벤트를 제공하지 않습니다. 현재는 등록하지 않습니다. 도입 시 Google 서명키/issuer/audience 검증과 이벤트 JTI의 중복 방지, 토큰별 식별자·검증된 subject의 대응, 재동의/회전 이후 늦게 도착한 이벤트, 놓친 이벤트를 모두 고려해야 합니다. Google 이벤트는 호스트의 무통지 연결 해제를 알려 주는 기능이 아닙니다. 서로 다른 호스트가 동일 Google subject를 쓰므로 subject만으로 전체 연결을 삭제하거나 원본·전사문·공유 프로필을 지우지 않습니다. 미확인 prefix/해시나 오래된 이벤트를 근거로 정상 grant를 폐기하지 않습니다. 현 단계는 호스트 표준 철회 요청 및 Google 갱신 거부를 이용한 감지와 Worker 연결 확인으로 범위를 제한합니다.
 
@@ -305,7 +309,7 @@ python3 scripts/cloud-run-resources.py disconnect-all --apply --google-grant-rev
    제거 범위: `scribeflow-mcp` Cloud Run 서비스, `scribeflow-transcribe` Job, `scribeflow-oauth` Firestore 데이터베이스·OAuth 로그인 상태, `scribeflow` Artifact Registry 저장소와 이미지, `scribeflow-worker`·`scribeflow-gateway` 서비스 계정 및 관련 IAM, `scribeflow-google-client-secret`·`scribeflow-oauth-seed`·구형 앱 전용 인증 비밀. 전용 CLI 프로필 버킷 및 Remote OAuth·Desktop 설정용 앱 비밀도 포함합니다. Firestore·이미지 및 복구 정책이 없는 버킷 삭제는 되돌릴 수 없습니다.
 
 3. **Google Auth Platform**의 [클라이언트](https://console.cloud.google.com/auth/clients)에서 ScribeFlow 전용 OAuth **웹 및 데스크톱 클라이언트**를 삭제합니다. 브랜드·테스트 사용자 설정은 프로젝트에 남을 수 있으나, 공용 프로젝트라면 다른 앱을 위해 보존하세요.
-4. **Secret Manager**: OpenAI API 키를 저장한 Secret과 이전 버전의 rclone 인증 비밀은 *ScribeFlow 전용이고 더 이상 필요하지 않은 경우에만* 수동으로 삭제합니다. 다른 서비스가 사용하는 기존 비밀이면 유지합니다. **OpenAI API 키도** 다른 용도가 없다면 [OpenAI 대시보드](https://platform.openai.com/api-keys)에서 별도로 폐기합니다. rclone 인증 설정도 다른 프로그램에서 사용한다면 유지합니다.
+4. **Secret Manager**: 전사 API 키를 저장한 Secret은 *ScribeFlow 전용이고 더 이상 필요하지 않은 경우에만* 수동으로 삭제합니다. 다른 서비스가 사용하는 기존 비밀이면 유지합니다. **OpenAI API 키도** 다른 용도가 없다면 [OpenAI 대시보드](https://platform.openai.com/api-keys)에서 별도로 폐기합니다. rclone 인증 설정도 다른 프로그램에서 사용한다면 유지합니다.
 5. **과금·잔여 리소스**: [예산 알림](https://console.cloud.google.com/billing/budgets), Cloud Build 스테이징 스토리지, Cloud Logging 및 기타 Google Cloud 자원을 검토합니다. 공용 결제 계정·공용 Cloud Shell 설정은 자동 삭제하지 않습니다.
 6. **Google Cloud 프로젝트 자체 폐기(선택):** 이 프로젝트에 ScribeFlow 외의 데이터나 서비스가 없다는 것을 확인한 뒤 [리소스 관리자](https://console.cloud.google.com/cloud-resource-manager)에서 **해당 프로젝트를 종료**하면 남은 프로젝트 소유 자원도 정리할 수 있습니다. 프로젝트 삭제는 광범위하게 파괴적이므로 앱 제거 스크립트가 자동 수행하지 않습니다. Google Cloud 결제 계정과 OpenAI 계정은 별도입니다.
 7. **로컬 설치물**: 실행 중인 전사가 없을 때 `scribeflow auth remove`(macOS 전용), `uv tool uninstall scribeflow`, 소스 체크아웃·전용 캐시를 제거합니다. 공용 `rclone.conf`, uv 캐시, FFmpeg·Python과 **사용자 원본 오디오 및 완성된 TXT**는 자동 삭제하지 않습니다.

@@ -181,6 +181,22 @@ esac
         self.assertIn("missing or invalid", result.stderr)
         self.assertEqual(calls, [])
 
+    def test_explicit_private_release_record_is_used_without_changing_public_gate(self):
+        public = {"production_ready": False, "blockers": ["deployment-specific review required"]}
+        self.release_status.write_text(json.dumps(public))
+        private = self.root / "private-release.json"
+        private.write_text(json.dumps({"production_ready": True, "blockers": []}))
+        result, calls = self.run_script(SCRIBEFLOW_RELEASE_STATUS=str(private))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sum(" update " in call for call in calls), 2)
+        self.assertEqual(json.loads(self.release_status.read_text()), public)
+        private.unlink()
+        self.calls.unlink()
+        result, calls = self.run_script(SCRIBEFLOW_RELEASE_STATUS=str(private))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing or invalid", result.stderr)
+        self.assertFalse(any(" update " in call for call in calls))
+
     def test_strict_cutover_requires_full_ci_and_fail_closed_protocol_review(self):
         old = "ghcr.io/example/scribeflow@sha256:" + "a" * 64
         new = "ghcr.io/example/scribeflow@sha256:" + "b" * 64

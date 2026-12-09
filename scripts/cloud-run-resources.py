@@ -18,7 +18,12 @@ PROJECT = os.environ["GCP_PROJECT"]
 def release_gate(primary_update=None, *, strict_cutover=False):
     """Do not allow an incomplete migration candidate to mutate production."""
     try:
-        status = json.loads(Path(__file__).with_name("cloud-release-status.json").read_text())
+        # The repository ships only a generic closed gate. Deployment-specific
+        # approvals and evidence belong in an explicitly selected private file.
+        path = Path(os.environ.get("SCRIBEFLOW_RELEASE_STATUS") or Path(__file__).with_name("cloud-release-status.json")).expanduser()
+        status = json.loads(path.read_text())
+        if not isinstance(status, dict):
+            raise ValueError("Release status must be an object")
     except (OSError, ValueError):
         sys.exit("Production release status is missing or invalid; no deployment allowed.")
     if primary_update is not None:
@@ -47,7 +52,7 @@ def release_gate(primary_update=None, *, strict_cutover=False):
                   "Reviewed compatible update of the existing primary deployment only.")
             return
         sys.exit("Primary update blocked: exact reviewed immutable image pair required.")
-    if (not isinstance(status, dict) or status.get("production_ready") is not True
+    if (status.get("production_ready") is not True
             or status.get("blockers") != []):
         sys.exit("Production release blocked: verify all migration release conditions before deploying.")
 
