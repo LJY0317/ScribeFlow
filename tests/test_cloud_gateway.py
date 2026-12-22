@@ -275,7 +275,7 @@ class CloudGatewayTests(unittest.TestCase):
                     with self.subTest(email=email), patch.dict(os.environ, {"SCRIBEFLOW_DRIVE_JOB_KEY": key}), \
                          patch("fastmcp.server.dependencies.get_access_token", return_value=grant), \
                          patch("scribeflow.cloud_gateway.check_file", return_value={
-                             "name": "audio.wav", "can_download": True, "can_save_transcript": True,
+                             "name": "audio.wav", "can_download": True, "can_save_transcript": True, "size_bytes": 100,
                          }) as check_file, \
                          patch("scribeflow.cloud_gateway.DeduplicatingCloudRunJobs.start",
                                return_value=submitted) as launch:
@@ -294,6 +294,38 @@ class CloudGatewayTests(unittest.TestCase):
                         self.assertEqual(opened.connection_grant, binding)
                         self.assertEqual(opened.owner, subject)
 
+        asyncio.run(check())
+
+    def test_oversized_video_is_refused_with_local_guidance_before_any_job(self):
+        from cryptography.fernet import Fernet
+        from fastmcp import Client
+        from fastmcp.exceptions import ToolError
+        from fastmcp.server.auth import AccessToken
+        from scribeflow.cloud_storage import MAX_SOURCE_BYTES
+
+        key = Fernet.generate_key().decode()
+        server = self.server(SCRIBEFLOW_DRIVE_JOB_KEY=key)
+        grant = AccessToken(
+            token="fake", client_id="owner-id", scopes=["https://www.googleapis.com/auth/drive"],
+            expires_at=int(time.time()) + 3600,
+            claims={"sub": "owner-id", "email": "owner@example.com", "email_verified": True,
+                    "scribeflow_connection_grant": "sf-oauth-v2-" + "b" * 64 + "__" + "x" * 43},
+        )
+        file = {"name": "meeting.MOV", "can_download": True, "size_bytes": MAX_SOURCE_BYTES}
+
+        async def check():
+            async with Client(server) as client:
+                with patch.dict(os.environ, {"SCRIBEFLOW_DRIVE_JOB_KEY": key}), \
+                     patch("fastmcp.server.dependencies.get_access_token", return_value=grant), \
+                     patch("scribeflow.cloud_gateway.check_file", return_value=file), \
+                     patch("scribeflow.cloud_gateway.DeduplicatingCloudRunJobs.start",
+                           return_value={"status": "submitted"}) as submit:
+                    await client.call_tool("transcribe_audio", {"file_id": "video_" + "a" * 25})
+                    submit.assert_called_once()
+                    file["size_bytes"] += 1
+                    with self.assertRaisesRegex(ToolError, "scribeflow transcribe"):
+                        await client.call_tool("transcribe_audio", {"file_id": "video_" + "a" * 25})
+                    submit.assert_called_once()
         asyncio.run(check())
 
     def test_linked_replacement_keeps_explicit_transcript_id_and_markdown_format(self):
@@ -319,7 +351,7 @@ class CloudGatewayTests(unittest.TestCase):
                      patch("fastmcp.server.dependencies.get_access_token", return_value=grant), \
                      patch("scribeflow.cloud_gateway.check_file", return_value={
                          "name": "audio.m4a", "can_download": True,
-                         "can_save_transcript": False,
+                         "can_save_transcript": False, "size_bytes": 100,
                      }), \
                      patch("scribeflow.cloud_gateway.DeduplicatingCloudRunJobs.start",
                            return_value={"status": "submitted"}) as submit:

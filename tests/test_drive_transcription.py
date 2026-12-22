@@ -285,6 +285,55 @@ class DriveTranscriptionTests(unittest.TestCase):
         self.can_add_to_folder.assert_not_called()
         self.update_transcript.assert_called_once_with(self.target, self.new_text, "text/markdown")
 
+    def test_same_title_recording_keeps_both_transcripts(self):
+        other = stamp_transcript("Other speech", "b" * 64, replace(self.metadata, source_filename="sample.mp4"))
+        self.sibling_transcripts.return_value = [self.target]
+        self.read_transcript.return_value = other.encode()
+        # The publication check looks only for the new name, which is free.
+        self.sibling_transcripts.side_effect = lambda drive, source, names: (
+            [self.target] if "sample.txt" in names else [])
+        self.assertEqual(self.run_drive()["transcript_name"], "sample.m4a.txt")
+        self.create_transcript.assert_called_once_with(self.folder, "sample.m4a.txt", self.new_text, "text/plain")
+        self.update_transcript.assert_not_called()
+        # An earlier version of this same file is not another recording.
+        self.read_transcript.return_value = stamp_transcript("Old version", "b" * 64, self.metadata).encode()
+        (self.root / "audio.m4a").unlink()
+        with self.assertRaises(DriveTranscriptionError) as failure:
+            self.run_drive()
+        self.assertEqual(failure.exception.code, "destination_conflict")
+        self.transcribe.assert_called_once()
+
+    def test_video_is_deleted_after_extraction_and_keeps_its_identity(self):
+        from unittest.mock import Mock
+        from scribeflow.media import MediaError
+        self.source["title"] = "sample.mov"
+        marker = Mock()
+
+        def extract(video, directory):
+            self.assertEqual(video.read_bytes(), self.audio)
+            sound = directory / "sound.m4a"
+            sound.write_bytes(b"sound")
+            return sound, "stream-copy"
+
+        def engine(source, output_format, **kwargs):
+            self.assertEqual([p.name for p in self.root.iterdir()], ["sound.m4a"])
+            self.assertEqual((kwargs["origin"].sha256, kwargs["origin"].size_bytes), (self.sha, len(self.audio)))
+            self.assertEqual(kwargs["source_filename"], "sample.mov")
+            output = Path(source).with_suffix(".txt")
+            output.write_bytes(self.new_text)
+            return {"ok": True, "transcript": str(output), "model": "gpt-transcribe"}
+
+        self.transcribe.side_effect = engine
+        with patch("scribeflow.drive_transcription.extract_audio", side_effect=extract):
+            self.assertEqual(self.run_drive(before_inference=marker)["transcript_name"], "sample.txt")
+        marker.assert_called_once()
+        with patch("scribeflow.drive_transcription.extract_audio", side_effect=MediaError("no_audio_track", "none")), \
+             self.assertRaises(DriveTranscriptionError) as failure:
+            self.run_drive(before_inference=marker)
+        self.assertEqual(failure.exception.code, "no_audio_track")
+        marker.assert_called_once()
+        self.transcribe.assert_called_once()
+
     def test_same_name_conflict_or_temporary_candidate_error_never_bills(self):
         self.sibling_transcripts.return_value = [self.target]
         self.read_transcript.return_value = b"unrelated user file"

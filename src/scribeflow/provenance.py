@@ -87,6 +87,13 @@ def transcript_model(transcript: str) -> dict | None:
     return details
 
 
+def transcript_source_name(transcript: str) -> str | None:
+    """Read the recorded file name; SHA-only transcripts have none."""
+    footer = _FOOTER.search(transcript)
+    match = re.search(r"Source: (\"(?:[^\"\\]|\\.)*\") \|", footer["metadata"] or "") if footer else None
+    return json.loads(match[1]) if match else None
+
+
 def transcript_detail(transcript: str) -> str:
     footer = _FOOTER.search(transcript)
     match = re.search(r" \| Transcript SHA256: [0-9a-f]{64} \| Detail: (speakers_and_words|speakers|words)(?= \| Provider:)", footer["metadata"] or "") if footer else None

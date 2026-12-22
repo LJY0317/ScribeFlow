@@ -9,11 +9,12 @@ from pathlib import Path
 from .cloud_run import normalize_output_format, normalize_transcription_model, normalize_transcription_detail, transcription_variant
 from .drive_mcp import DriveMCP, quote_query
 from .drive_history import find_moved_matches, read_candidate as _read_candidate
-from .engine import SUPPORTED_AUDIO_SUFFIXES
+from .engine import SUPPORTED_SUFFIXES
 from .models import configured_model, model_spec
+from .media import MediaError, Origin, extract_audio
 from .linked_drive import can_add_to_folder
 from .pipeline import transcribe
-from .provenance import can_upgrade_transcript, model_upgrade_recommended, source_fingerprint, transcript_model, transcript_detail
+from .provenance import can_upgrade_transcript, model_upgrade_recommended, source_fingerprint, transcript_model, transcript_detail, transcript_source_name
 
 
 class DriveTranscriptionError(ValueError):
@@ -60,6 +61,16 @@ def _siblings(drive: DriveMCP, source: dict, names: tuple[str, ...]) -> list[dic
         "title = " + quote_query(name) for name in names
     ) + ")"
     return drive.search(query)
+
+
+def _belongs_to_another_recording(drive: DriveMCP, records: list[dict], name: str) -> bool:
+    """Only an identified transcript of a differently named file may be stepped around."""
+    for record in records:
+        candidate = _read_candidate(drive, record)
+        recorded = transcript_source_name(candidate[0].decode("utf-8-sig")) if candidate and candidate[1] else None
+        if recorded is None or recorded == name:
+            return False
+    return True
 
 
 def _one(matches: list[tuple[dict, bytes]]) -> tuple[dict, bytes] | None:
@@ -189,7 +200,7 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
     source = drive.metadata(file_id)
     name = source["title"]
     suffix = Path(name).suffix.lower()
-    if source.get("trashed") or suffix not in SUPPORTED_AUDIO_SUFFIXES:
+    if source.get("trashed") or suffix not in SUPPORTED_SUFFIXES:
         raise DriveTranscriptionError("unsupported_audio", "Select a supported, non-trashed audio file.")
     if not source.get("etag"):
         raise DriveTranscriptionError("missing_etag", "Google MCP must provide an exact source ETag.")
@@ -198,12 +209,20 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
     spec = model_spec(model)
     normalize_transcription_model(model, hints.get("prompt", ""), keywords=hints.get("keywords", ()), language=hints.get("language", "auto"))
     detail = normalize_transcription_detail(model, detail)
+    # meeting.mp4 and meeting.m4a share meeting.txt; the later one becomes meeting.mp4.txt.
+    full_stem = name
     if not output_name and (not replace_existing or detail != "plain"):
         stem += transcription_variant(model, detail)
+        full_stem += transcription_variant(model, detail)
     desired = output_name or stem + "." + output_format
     if output_name and (Path(desired).name != desired or Path(desired).suffix.lower() != "." + output_format):
         raise ValueError("Output name must be a filename in the requested format")
-    names = (desired,) if replace_existing or output_name else (stem + ".txt", stem + ".md")
+    if output_name:
+        names = (desired,)
+    elif replace_existing:
+        names = (desired, full_stem + "." + output_format)
+    else:
+        names = (stem + ".txt", stem + ".md", full_stem + ".txt", full_stem + ".md")
     previous_model = None
     # Local staging has a safe filename; the provenance keeps the actual Drive name.
     audio = private / ("audio" + suffix)
@@ -258,9 +277,13 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
                     return _reuse_output(record, data, model, source)
                 selected, old_data = match
                 output_format = Path(record["title"]).suffix.lower()[1:]
-            elif any(record["title"] == desired for record in siblings):
-                raise DriveTranscriptionError("destination_conflict", "The requested filename already exists but does not match the recording.")
-            elif not output_name:
+            elif occupied := [record for record in siblings if record["title"] == desired]:
+                alternative = full_stem + "." + output_format
+                if (output_name or any(record["title"] == alternative for record in siblings)
+                        or not _belongs_to_another_recording(drive, occupied, name)):
+                    raise DriveTranscriptionError("destination_conflict", "The requested filename already exists but does not match the recording.")
+                desired = alternative
+            if not match and not output_name:
                 moved = find_moved_matches(drive, names, source_sha,
                                            exclude={record["id"] for record in siblings})
                 # A different provider or detail is a distinct requested variant.
@@ -291,13 +314,25 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
     elif not parent_id or not can_add_to_folder(drive.metadata(parent_id)):
         raise PermissionError("The connected account cannot create a transcript beside the recording")
 
+    # Stop on a silent or ambiguous video before any paid-request marker, and
+    # release the picture's disk space before splitting or uploading the sound.
+    origin = None
+    try:
+        extracted = extract_audio(audio, private)
+    except MediaError as exc:
+        raise DriveTranscriptionError(exc.code, str(exc)) from exc
+    if extracted:
+        origin = Origin(source_sha, audio.stat().st_size, extracted[1])
+        audio.unlink()
+        audio = extracted[0]
+
     if authorization_check is not None:
         authorization_check()
     if before_inference is not None:
         before_inference(output_format)
     result = transcribe(str(audio), output_format=output_format, source_filename=name,
                         source_drive_file_id=file_id,
-                        retain_chunks=False,
+                        retain_chunks=False, **({"origin": origin} if origin else {}),
                         **({"before_request": authorization_check} if authorization_check is not None else {}),
                         **({"model": model} if model != configured_model() else {}),
                         **({"detail": detail} if detail != "plain" else {}), **hints)

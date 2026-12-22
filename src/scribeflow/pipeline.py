@@ -15,6 +15,7 @@ import shutil
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from math import ceil
@@ -26,15 +27,16 @@ from .cloud_run import normalize_language, normalize_output_format, normalize_tr
 from .models import configured_model, model_spec
 from .drive_lookup import local_drive, scan_drive
 from .engine import (
-    SUPPORTED_AUDIO_SUFFIXES,
+    SUPPORTED_SUFFIXES,
     clock,
     hash_file,
     transcribe_file,
 )
 from .formatting import format_paragraphs
+from .media import MediaError, Origin, extract_audio
 from .provenance import (
     TranscriptMetadata, build_revision, can_upgrade_transcript,
-    source_fingerprint, stamp_transcript, transcript_model, transcript_detail,
+    source_fingerprint, stamp_transcript, transcript_model, transcript_detail, transcript_source_name,
 )
 
 @dataclass(frozen=True)
@@ -69,7 +71,7 @@ def _drive_file_id(source: str) -> str | None:
 
 def _require_supported_audio_path(path: str) -> None:
     suffix = posixpath.splitext(path)[1].lower()
-    if suffix not in SUPPORTED_AUDIO_SUFFIXES:
+    if suffix not in SUPPORTED_SUFFIXES:
         raise ValueError(
             f"지원하지 않는 오디오 확장자입니다: {suffix or '(없음)'}. "
             "ScribeFlow는 손실 재인코딩을 자동 수행하지 않습니다."
@@ -141,6 +143,8 @@ def _transcribe_drive_cli(
                 binary_transfer=drive.binary_transfer, **hints,
             )
         except DriveTranscriptionError as exc:
+            if isinstance(exc.__cause__, MediaError):
+                print(f"안내: {exc}", file=sys.stderr)
             return {"ok": False, "status": exc.code, "source": source, "transcript": None}
     return {**result, "source": source, "transcript": result.get("transcript_name")}
 
@@ -261,6 +265,8 @@ def collect_run_metadata(job_dir: Path, manifest: dict, *, output_format: str,
     }
     if revision := build_revision():
         run["build_revision"] = revision
+    if manifest.get("audio_extraction"):
+        run["audio_extraction"] = manifest["audio_extraction"]
     if source_drive_file_id:
         run["source_drive_file_id"] = source_drive_file_id
     execution = os.environ.get("CLOUD_RUN_EXECUTION", "")
@@ -287,6 +293,7 @@ def transcribe(
     model: str | None = None,
     detail: str = "plain",
     before_request=None,
+    origin: Origin | None = None,
 ) -> dict:
     """Create exactly one adjacent TXT or Markdown file; preserve failed jobs for retry."""
     keywords, prompt = normalize_transcription_context(keywords, prompt)
@@ -333,16 +340,44 @@ def transcribe(
     lock_target = str(Path(paths.transcript).with_suffix(""))
     output_lock_key = hashlib.sha256(("destination:\n" + lock_target).encode()).hexdigest()
     with job_lock(cache, output_lock_key):
-        return _transcribe_locked(
+        result = _transcribe_locked(
             paths, cache, language=language, keywords=keywords, prompt=prompt,
             chunk_seconds=chunk_seconds, overlap_seconds=overlap_seconds,
             keep_failed=keep_failed, model=model, replace_existing=replace_existing,
             source_filename=source_filename, retain_chunks=retain_chunks,
             **({"source_drive_file_id": source_drive_file_id} if source_drive_file_id else {}),
             alternate_transcript=alternate,
+            **({"origin": origin} if origin else {}),
             **({"detail": detail} if detail != "plain" else {}),
             **({"before_request": before_request} if before_request is not None else {}),
         )
+    original = Path(paths.source)
+    if default_output and source_filename is None and result["status"] == "source_mismatch":
+        occupied = Path(paths.transcript).read_text(encoding="utf-8-sig")
+        if transcript_source_name(occupied) not in (None, original.name):
+            # meeting.mp4 and meeting.m4a share meeting.txt; the later one becomes meeting.mp4.txt.
+            variant = "" if replace_existing and detail == "plain" else transcription_variant(model, detail)
+            return transcribe(
+                source, str(original.with_name(original.name + variant + "." + output_format)),
+                language=language, keywords=keywords, prompt=prompt, chunk_seconds=chunk_seconds,
+                overlap_seconds=overlap_seconds, replace_existing=replace_existing,
+                output_format=output_format, retain_chunks=retain_chunks, model=model, detail=detail,
+                before_request=before_request,
+            )
+    return result
+
+
+@contextmanager
+def _engine_input(source: Path, cache: Path, signature: str, source_sha: str, origin: Origin | None):
+    """Yield the audio to transcribe; a local video's sound exists only for this block."""
+    if origin is None:
+        key = hashlib.sha256(("sound:" + signature).encode()).hexdigest()
+        with download_workspace(cache, key) as directory:
+            extracted = extract_audio(source, directory)
+            if extracted:
+                yield extracted[0], Origin(source_sha, source.stat().st_size, extracted[1])
+                return
+    yield source, origin
 
 
 def _transcribe_locked(
@@ -352,11 +387,11 @@ def _transcribe_locked(
     source_filename: str | None = None, retain_chunks: bool = True,
     alternate_transcript: str | None = None, detail: str = "plain",
     source_drive_file_id: str | None = None,
-    before_request=None,
+    before_request=None, origin: Origin | None = None,
 ) -> dict:
     """Select one local output while holding the destination lock."""
     local_source = Path(paths.source).resolve(strict=True)
-    source_sha = hash_file(local_source)
+    source_sha = origin.sha256 if origin else hash_file(local_source)
     replacement = None
     previous_model = None
     matches = []
@@ -410,14 +445,16 @@ def _transcribe_locked(
             ensure_free_destination(paths)
         try:
             started = time.monotonic()
-            transcribe_file(
-                local_source, job_dir, chunk_seconds=chunk_seconds,
-                overlap_seconds=overlap_seconds, language=language,
-                keywords=keywords, prompt=prompt, model=model,
-                **({"retain_chunks": False} if not retain_chunks else {}),
-                **({"detail": detail} if detail != "plain" else {}),
-                **({"before_request": before_request} if before_request is not None else {}),
-            )
+            with _engine_input(local_source, cache, signature, source_sha, origin) as (audio, identity):
+                transcribe_file(
+                    audio, job_dir, chunk_seconds=chunk_seconds,
+                    overlap_seconds=overlap_seconds, language=language,
+                    keywords=keywords, prompt=prompt, model=model,
+                    **({"retain_chunks": False} if not retain_chunks else {}),
+                    **({"detail": detail} if detail != "plain" else {}),
+                    **({"before_request": before_request} if before_request is not None else {}),
+                    **({"origin": identity} if identity else {}),
+                )
             manifest = json.loads(
                 (job_dir / "manifest.json").read_text(encoding="utf-8")
             )
@@ -435,7 +472,7 @@ def _transcribe_locked(
                 recognized,
                 manifest["source_sha256"],
                 TranscriptMetadata(
-                    source_filename=source_filename or manifest["source_filename"],
+                    source_filename=source_filename or local_source.name,
                     source_size_bytes=manifest["source_size"],
                     duration_seconds=manifest["duration_seconds"],
                     provider=model_spec(manifest["model"]).provider,
@@ -452,12 +489,14 @@ def _transcribe_locked(
                 ),
             )
             if (manifest["source_sha256"] != settings["source_sha256"]
-                    or hash_file(local_source) != settings["source_sha256"]):
+                    or (origin is None and hash_file(local_source) != settings["source_sha256"])):
                 raise ValueError("전사 중에 원본 음성이 변경되었습니다.")
             if replacement and hash_file(Path(paths.transcript)) != replacement.transcript_sha256:
                 raise ValueError("전사 중에 기존 전사문이 변경되었습니다.")
             _publish_local(contents, Path(paths.transcript), replace=replacement is not None)
         except BaseException:
+            # Paid text may be resumed; audio pieces are recreated from the source.
+            shutil.rmtree(job_dir / "audio_chunks", ignore_errors=True)
             if not keep_failed and job_dir.is_dir():
                 try:
                     shutil.rmtree(job_dir)

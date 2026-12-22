@@ -17,12 +17,13 @@ from pathlib import Path
 from . import gemini_transcribe, openai_transcribe
 from .cloud_run import normalize_transcription_model, normalize_transcription_detail
 from .models import configured_model, model_spec, model_limits
+from .media import VIDEO_SUFFIXES, Origin
 from .provenance import build_revision
 from . import __version__
 
-SUPPORTED_AUDIO_SUFFIXES = frozenset({
+SUPPORTED_SUFFIXES = frozenset({
     ".flac", ".mp3", ".mp4", ".mpeg", ".mpga", ".m4a", ".ogg", ".wav", ".webm",
-})
+}) | VIDEO_SUFFIXES
 
 
 def auto_chunk_seconds(
@@ -319,6 +320,7 @@ def transcribe_file(
     overlap_seconds: int = 3, language: str = "auto",
     keywords: tuple[str, ...] = (), prompt: str = "",
     *, model: str | None = None, retain_chunks: bool = True, detail: str = "plain", before_request=None,
+    origin: Origin | None = None,
 ) -> Path:
     """Transcribe the original file when possible, otherwise stream-copy chunks."""
     model = model or configured_model()
@@ -329,7 +331,7 @@ def transcribe_file(
     source = source.expanduser().resolve(strict=True)
     output = output.expanduser().resolve()
     info = inspect_audio(source)
-    if source.suffix.lower() not in SUPPORTED_AUDIO_SUFFIXES:
+    if source.suffix.lower() not in SUPPORTED_SUFFIXES:
         raise ValueError(
             f"지원하지 않는 파일 형식입니다: {source.suffix}. "
             "ScribeFlow는 손실 재인코딩을 자동으로 하지 않습니다."
@@ -349,12 +351,12 @@ def transcribe_file(
             "분할이 필요한 다중 오디오 트랙 파일은 지원하지 않습니다. "
             "한 트랙만 선택하면 다른 트랙의 발화가 유실될 수 있습니다."
         )
-    source_sha256 = hash_file(source)
+    source_sha256 = origin.sha256 if origin else hash_file(source)
     base_config = {
         "schema": 2,
         "source_filename": source.name,
         "source_sha256": source_sha256,
-        "source_size": info["size_bytes"],
+        "source_size": origin.size_bytes if origin else info["size_bytes"],
         "duration_seconds": info["duration_seconds"],
         "model": model,
         "encoding": "original" if direct else "stream-copy",
@@ -364,6 +366,7 @@ def transcribe_file(
         "chunk_seconds": chunk_seconds,
         "overlap_seconds": overlap_seconds,
         **({"detail": detail} if detail != "plain" else {}),
+        **({"audio_extraction": origin.extraction} if origin else {}),
     }
     manifest = output / "manifest.json"
     chunk_dir = output / "audio_chunks"

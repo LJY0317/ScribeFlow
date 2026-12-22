@@ -14,12 +14,13 @@ from fastmcp import Context
 
 from .cloud_dedup import DeduplicatingCloudRunJobs, FirestoreJobClaims, DATABASE
 from .cloud_run import _FILE_ID, CloudRunJobs, CloudRunTarget, normalize_transcription_model, normalize_transcription_detail, TranscriptionDetail
+from .cloud_storage import MAX_SOURCE_BYTES
 from .cloud_publication import CloudPublicationStore, approval_prompt, approval_reply, resume_publication
 from .cloud_grant import GrantCheckpoint
 from .drive_mcp import DriveApprovalChallenge, DriveMCP, PROTOCOL_VERSION
 from .drive_history import list_transcriptions as list_drive_transcriptions
 from mcp.types import InputRequiredResult
-from .engine import SUPPORTED_AUDIO_SUFFIXES
+from .engine import SUPPORTED_SUFFIXES
 from .models import configured_model, capabilities
 from .linked_drive import (
     DRIVE_SCOPE,
@@ -44,6 +45,14 @@ _AGENT_HINTS = ("Choose optional hints automatically when known and useful; othe
                 "never switch providers after failure or start an extra paid comparison without authorization. "
                 "Prefer speaker separation for conversations when attribution matters; segment-local labels are not identities. "
                 "Use word timing only when useful. Output format: 'txt' or 'md'. ")
+
+_TOO_LARGE = (
+    f"This file exceeds the {MAX_SOURCE_BYTES // 10**9} GB server limit. No job started and nothing was charged. "
+    "If you can run commands on the user's own computer, offer to process it there with the local ScribeFlow CLI: "
+    "`scribeflow transcribe <Drive file ID>`. Ask first: it downloads the whole file temporarily, needs that much free disk space, "
+    "the user's local ScribeFlow setup and OpenAI key, and incurs the provider's charge. It deletes the video right after taking out the sound "
+    "and saves only the transcript beside the video in Drive. If you cannot run commands there, explain this option to the user."
+)
 
 _GOOGLE_PROFILE = "https://www.googleapis.com/auth/userinfo.profile"
 _GOOGLE_EMAIL = "https://www.googleapis.com/auth/userinfo.email"
@@ -313,7 +322,7 @@ def create_server():
             if not _FILE_ID.fullmatch(file_id):
                 raise ValueError("Invalid source Drive file ID")
             record = await asyncio.to_thread(drive.metadata, file_id)
-            if record.get("trashed") or os.path.splitext(record.get("title", ""))[1].lower() not in SUPPORTED_AUDIO_SUFFIXES:
+            if record.get("trashed") or os.path.splitext(record.get("title", ""))[1].lower() not in SUPPORTED_SUFFIXES:
                 raise ValueError("Select a supported non-trashed recording")
         result = await asyncio.to_thread(list_drive_transcriptions, drive, page_token=page_token,
                                          scope=scope, scan_all=scan_all, source_file_id=file_id,
@@ -344,8 +353,10 @@ def create_server():
         file = await asyncio.to_thread(check_file, credential, file_id)
         if not file["can_download"]:
             raise PermissionError("The connected account must be able to read the audio")
-        if os.path.splitext(file["name"])[1].lower() not in SUPPORTED_AUDIO_SUFFIXES:
-            raise ValueError("Select a supported audio file")
+        if os.path.splitext(file["name"])[1].lower() not in SUPPORTED_SUFFIXES:
+            raise ValueError("Select a supported audio or video file")
+        if file["size_bytes"] > MAX_SOURCE_BYTES:
+            raise ValueError(_TOO_LARGE)
         options.update(owner=str(token.claims["sub"]), drive_envelope=credential.seal(file_id))
         return await asyncio.to_thread(backend.start,
             file_id, keywords=keywords, prompt=prompt, retry=retry, language=language,
@@ -355,7 +366,8 @@ def create_server():
 
     @server.tool(
         description=(
-            "Transcribe one Google Drive audio by file ID; new inference incurs selected provider charges. "
+            "Transcribe one Google Drive recording by file ID: audio, or the sound of a video up to 9 GB "
+            "(the picture is never sent to the provider). A video without sound or with several audio tracks stops without a provider charge. New inference incurs selected provider charges. "
             + _AGENT_HINTS +
             "Model-specific variants can use separate siblings, preserving the ordinary transcript. "
             "Wait for any active job on the same source to finish before requesting a different model or detail. "

@@ -100,6 +100,12 @@ def clean_cache(root: Path) -> dict:
         if not (path / ".published").is_file() and age < MAX_AGE_SECONDS and (
             total <= MAX_TOTAL_BYTES or age < MIN_IDLE_SECONDS_FOR_SIZE_CLEANUP
         ):
+            # Keep paid text for a retry, but not audio left by a killed process.
+            try:
+                with job_lock(root, path.name).acquire(timeout=0):
+                    shutil.rmtree(path / "audio_chunks", ignore_errors=True)
+            except Timeout:
+                pass
             continue
         lock = job_lock(root, path.name)
         try:

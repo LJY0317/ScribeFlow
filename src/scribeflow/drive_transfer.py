@@ -154,7 +154,8 @@ class WorkspaceTransfer:
         # Incomplete or unverified data never reaches the transcription engine.
         with tempfile.TemporaryDirectory(prefix=".transfer-", dir=destination.parent) as directory:
             temporary = Path(directory) / "blob"
-            self._fetch(drive, record.get("id", ""), temporary, size, timeout=600)
+            self._fetch(drive, record.get("id", ""), temporary, size,
+                        timeout=max(600, size // 2_000_000))
             digest = hashlib.sha256()
             with temporary.open("rb") as stream:
                 for block in iter(lambda: stream.read(1024 * 1024), b""):

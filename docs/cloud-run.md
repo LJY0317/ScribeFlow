@@ -37,11 +37,11 @@ cd ~/ScribeFlow
 - **무결성:** 녹음은 크기와 전후 ETag를 확인하고 SHA-256을 계산한 뒤에만 전사로 넘깁니다. TXT/Markdown은 10 MB까지 읽으며 크기와 기록된 본문 지문을 확인합니다. 다운로드에 실패하면 유료 전사를 시작하지 않습니다.
 - **CLI 고정:** Google은 최신 버전만 하나의 가변 URL로 배포합니다. 설치·갱신 스크립트는 [검토된 릴리스](../scripts/gwscli-release.json)의 크기와 SHA-256을 확인해 프로젝트의 비공개 버킷 `PROJECT_ID-scribeflow-tools`에 해시 이름으로 보관하고, 두 서비스 계정에 읽기 권한만 부여합니다. Gateway와 Worker는 배포 설정 `SCRIBEFLOW_GWSCLI_SHA256`과 일치하는 사본만 실행합니다. 따라서 Google이 새 버전을 배포해도 운영 중인 설치는 멈추지 않습니다. 버킷에는 사용자 데이터나 토큰을 저장하지 않으며, 공개 이미지에 Google 바이너리를 재배포하지 않습니다.
 - **CLI 갱신:** 새 릴리스를 검토해 `scripts/gwscli-release.json`을 바꾸고 `python3 scripts/check-gwscli-release.py`로 확인한 뒤 갱신 스크립트를 실행합니다. 이전 사본은 복구용으로 남습니다. 처음 설치하는 시점에 공식 파일이 검토된 릴리스와 다르면 변경 전에 중단합니다.
-- **용량:** [Cloud Run 임시 디스크](https://docs.cloud.google.com/run/docs/configuring/jobs/ephemeral-disk)를 `/scratch`에 마운트하고, 원본 크기의 두 배와 128 MiB 여유분을 확인합니다. 기본 10 GiB 디스크에서 원본·분할 파일·캐시는 작업 종료 시 제거됩니다.
+- **용량:** [Cloud Run 임시 디스크](https://docs.cloud.google.com/run/docs/configuring/jobs/ephemeral-disk)를 `/scratch`에 마운트하고, 원본 크기와 512 MiB 여유분을 확인합니다. 9GB를 넘는 파일은 작업을 시작하기 전에 거부하고 컴퓨터에서 처리하는 방법을 안내합니다. 영상은 음성을 꺼낸 즉시 삭제합니다. 기본 10 GiB 디스크에서 원본·분할 파일·캐시는 작업 종료 시 제거됩니다.
 
 원격 Worker는 Linux x86_64, 비루트, 단일 컨테이너·태스크, 자동 재시도 0회, 2700초 작업 제한을 사용합니다.
 
-**실패 코드:** `google_workspace_cli_unavailable`은 고정된 CLI를 읽거나 검증하지 못한 경우, `google_workspace_cli_error`는 파일 전송 실패, `cloud_scratch_capacity`는 디스크 부족, `google_mcp_error`는 검색·정보·저장용 MCP 실패입니다.
+**실패 코드:** `google_workspace_cli_unavailable`은 고정된 CLI를 읽거나 검증하지 못한 경우, `google_workspace_cli_error`는 파일 전송 실패, `cloud_scratch_capacity`는 디스크 부족, `no_audio_track`은 음성 없는 영상, `multiple_audio_tracks`는 음성 트랙이 여러 개인 영상, `unreadable_media`·`audio_extraction_failed`는 읽거나 음성을 꺼낼 수 없는 파일, `google_mcp_error`는 검색·정보·저장용 MCP 실패입니다.
 
 ## 3. OpenAI API 키 등록
 

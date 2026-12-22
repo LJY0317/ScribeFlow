@@ -30,14 +30,14 @@ class CloudStorageTests(unittest.TestCase):
             with self.assertRaises(DriveTransferError):
                 disk_root()
 
-    def test_capacity_is_based_on_free_bytes_not_256_mib(self):
+    def test_capacity_holds_one_source_and_the_working_reserve(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             private = root / "job"
             private.mkdir()
             size = 768 * 1024**2
             with patch("scribeflow.cloud_storage.disk_root", return_value=root), \
-                 patch("shutil.disk_usage", return_value=SimpleNamespace(free=2*size+WORKSPACE_RESERVE_BYTES)) as usage:
+                 patch("shutil.disk_usage", return_value=SimpleNamespace(free=size+WORKSPACE_RESERVE_BYTES)) as usage:
                 check_source_capacity(private, size)
                 with self.assertRaises(DriveTransferError):
                     check_source_capacity(private, size + 1)

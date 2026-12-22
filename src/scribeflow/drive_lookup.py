@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from .cache import download_workspace
 from .drive_mcp import DriveMCP, DriveMCPError, quote_query
-from .engine import SUPPORTED_AUDIO_SUFFIXES
+from .engine import SUPPORTED_SUFFIXES
 from .models import configured_model
 from .provenance import can_upgrade_transcript, source_fingerprint, transcript_model
 
@@ -120,7 +120,7 @@ def scan_drive(folder: str, recursive: bool = False, limit: int = 50, *, include
             transcripts.setdefault((record.get("parentId"), name), []).append(record)
     audio = sorted(
         (r for r in entries if r.get("fileSize") is not None
-         and Path(r.get("title", "")).suffix.lower() in SUPPORTED_AUDIO_SUFFIXES),
+         and Path(r.get("title", "")).suffix.lower() in SUPPORTED_SUFFIXES),
         key=lambda r: (r.get("title", ""), r["id"]),
     )
     pending, unverified, recorded = [], [], []
@@ -133,7 +133,8 @@ def scan_drive(folder: str, recursive: bool = False, limit: int = 50, *, include
         item = {"name": name, "drive_file_id": record["id"], "source": record.get("viewUrl") or
                 f"https://drive.google.com/file/d/{record['id']}/view",
                 "size_bytes": int(record["fileSize"])}
-        matches = [candidate for ext in (".txt", ".md") for candidate in transcripts.get((parent, stem + ext), [])]
+        matches = [candidate for base in (stem, name) for ext in (".txt", ".md")
+                   for candidate in transcripts.get((parent, base + ext), [])]
         if not matches:
             pending_count += 1
             if len(pending) < limit:

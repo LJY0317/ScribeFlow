@@ -15,8 +15,11 @@ import tempfile
 from .drive_transfer import DriveTransferError
 
 SCRATCH_DIR = Path("/scratch")
-# Leave room for the CLI, container overhead, manifest and transcript data.
-WORKSPACE_RESERVE_BYTES = 128 * 1024 * 1024
+# Room beside the source for a video's extracted sound, one upload piece, the
+# CLI and transcript data. Pieces are rendered and released one at a time.
+WORKSPACE_RESERVE_BYTES = 512 * 1024 * 1024
+# What the default 10 GiB disk and the job time limit can hold.
+MAX_SOURCE_BYTES = 9_000_000_000
 
 
 def disk_root() -> Path:
@@ -39,7 +42,7 @@ def disk_root() -> Path:
 
 
 def check_source_capacity(private: Path, size: int) -> None:
-    """Budget for the source, a full-size worst-case scratch copy and reserve."""
+    """Budget for the source and the working reserve."""
     root = disk_root()
     if not private.resolve(strict=True).is_relative_to(root):
         raise DriveTransferError("Job workspace is outside the configured scratch disk")
@@ -49,7 +52,7 @@ def check_source_capacity(private: Path, size: int) -> None:
         free = shutil.disk_usage(private).free
     except OSError:
         raise DriveTransferError("Cannot measure Cloud Run scratch disk capacity") from None
-    if 2 * size + WORKSPACE_RESERVE_BYTES > free:
+    if size + WORKSPACE_RESERVE_BYTES > free:
         raise DriveTransferError("Recording exceeds available Cloud Run scratch space; increase the disk allocation",
                                  reason="scratch_capacity")
 
