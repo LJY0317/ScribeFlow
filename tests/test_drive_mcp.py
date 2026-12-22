@@ -187,7 +187,7 @@ class DriveMCPTests(unittest.TestCase):
             self.assertEqual(self.drive.search(query), [{"id": "a"}, {"id": "b"}])
             self.assertEqual(query, "title = 'Owner\\'s file'")
             self.assertEqual(call.call_args_list[0].args[1], {
-                "query": query, "pageSize": 100, "excludeContentSnippets": True,
+                "query": query, "pageSize": 100, "excludeContentSnippets": True, "orderBy": "modifiedTime desc",
             })
             self.assertEqual(call.call_args_list[1].args[1]["pageToken"], "page2")
 

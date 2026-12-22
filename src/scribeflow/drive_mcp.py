@@ -178,7 +178,9 @@ class DriveMCP:
         return result
 
     def search_page(self, query: str, page_token: str = "", *, page_size: int = 100) -> dict:
-        args = {"query": query, "pageSize": page_size, "excludeContentSnippets": True}
+        # Without an explicit order Google silently omits files from multi-page results.
+        args = {"query": query, "pageSize": page_size, "excludeContentSnippets": True,
+                "orderBy": "modifiedTime desc"}
         if page_token:
             args["pageToken"] = page_token
         result = self.call("search_files", args)
