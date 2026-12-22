@@ -43,8 +43,6 @@ cd ~/ScribeFlow
 
 **실패 코드:** `google_workspace_cli_unavailable`은 고정된 CLI를 읽거나 검증하지 못한 경우, `google_workspace_cli_error`는 파일 전송 실패, `cloud_scratch_capacity`는 디스크 부족, `google_mcp_error`는 검색·정보·저장용 MCP 실패입니다.
 
-**계정별 CLI 프로필을 쓰던 설치:** 갱신 후 `SCRIBEFLOW_GWSCLI_PROFILES`·`SCRIBEFLOW_REMOTE_TRANSFER` 설정과 `/profile` 마운트는 더 이상 사용하지 않습니다. 새 구성을 실제로 확인한 뒤 마운트와 전용 프로필 버킷(저장된 Google 로그인 포함)을 직접 제거하세요. 제거 스크립트는 이 이전 버킷을 자동으로 찾지 않습니다. `/scratch`가 없는 설치는 `deploy-cloud-run.sh --reconfigure`로 디스크를 추가합니다.
-
 ## 3. OpenAI API 키 등록
 
 [OpenAI API 키](https://platform.openai.com/api-keys)를 생성하고 API 결제·사용량을 설정합니다. **ChatGPT 구독료와 API 사용료는 별개**입니다. 비밀값은 아래 프롬프트에만 입력하고 터미널 출력·코드·GitHub에 남기지 마세요.
@@ -317,6 +315,6 @@ python3 scripts/cloud-run-resources.py disconnect-all --apply --google-grant-rev
 4. **Secret Manager**: 전사 API 키를 저장한 Secret은 *ScribeFlow 전용이고 더 이상 필요하지 않은 경우에만* 수동으로 삭제합니다. 다른 서비스가 사용하는 기존 비밀이면 유지합니다. **OpenAI API 키도** 다른 용도가 없다면 [OpenAI 대시보드](https://platform.openai.com/api-keys)에서 별도로 폐기합니다. rclone 인증 설정도 다른 프로그램에서 사용한다면 유지합니다.
 5. **과금·잔여 리소스**: [예산 알림](https://console.cloud.google.com/billing/budgets), Cloud Build 스테이징 스토리지, Cloud Logging 및 기타 Google Cloud 자원을 검토합니다. 공용 결제 계정·공용 Cloud Shell 설정은 자동 삭제하지 않습니다.
 6. **Google Cloud 프로젝트 자체 폐기(선택):** 이 프로젝트에 ScribeFlow 외의 데이터나 서비스가 없다는 것을 확인한 뒤 [리소스 관리자](https://console.cloud.google.com/cloud-resource-manager)에서 **해당 프로젝트를 종료**하면 남은 프로젝트 소유 자원도 정리할 수 있습니다. 프로젝트 삭제는 광범위하게 파괴적이므로 앱 제거 스크립트가 자동 수행하지 않습니다. Google Cloud 결제 계정과 OpenAI 계정은 별도입니다.
-7. **로컬 인증 및 설치물**: 모든 연결을 해제하고 실제로 Google 권한을 철회할 때에는 ScribeFlow 전용 OAuth 인증 파일(기본 `~/.config/scribeflow/oauth/authorized-user.json`)을 정리합니다. 이전 버전에서 만든 `~/.config/scribeflow/gwscli-home`은 더 이상 사용하지 않으므로 함께 제거할 수 있습니다. `SCRIBEFLOW_DRIVE_CREDENTIALS`, `SCRIBEFLOW_GWSCLI_PATH`, `SCRIBEFLOW_CACHE_DIR`를 별도 설정했다면 실제 앱 소유 경로를 확인하세요. 철회된 토큰 기록을 앱 백업에 남기지 않습니다. 설치물까지 제거하는 경우 실행 중인 전사가 없을 때 `scribeflow auth remove`(macOS 전용), `uv tool uninstall scribeflow`, 소스 체크아웃·전용 캐시를 정리합니다. 공용 인증과 도구, **사용자 원본 오디오 및 완성된 TXT·Markdown**은 자동 삭제하지 않습니다.
+7. **로컬 인증 및 설치물**: 모든 연결을 해제하고 실제로 Google 권한을 철회할 때에는 ScribeFlow 전용 OAuth 인증 파일(기본 `~/.config/scribeflow/oauth/authorized-user.json`)을 정리합니다. `SCRIBEFLOW_DRIVE_CREDENTIALS`, `SCRIBEFLOW_GWSCLI_PATH`, `SCRIBEFLOW_CACHE_DIR`를 별도 설정했다면 실제 앱 소유 경로를 확인하세요. 철회된 토큰 기록을 앱 백업에 남기지 않습니다. 설치물까지 제거하는 경우 실행 중인 전사가 없을 때 `scribeflow auth remove`(macOS 전용), `uv tool uninstall scribeflow`, 소스 체크아웃·전용 캐시를 정리합니다. 공용 인증과 도구, **사용자 원본 오디오 및 완성된 TXT·Markdown**은 자동 삭제하지 않습니다.
 
 포트폴리오로 보존하려면 **GitHub의 공개 소스 저장소는 그대로 두세요.** GitHub 저장소는 Cloud Run 인스턴스·로컬 설치와 별개입니다.
