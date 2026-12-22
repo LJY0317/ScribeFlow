@@ -8,7 +8,7 @@ import re
 import time
 from dataclasses import dataclass
 
-from .drive_mcp import DriveMCP, DriveMCPError, MAX_DIRECT_MCP_BYTES, quote_query
+from .drive_mcp import DriveMCP, DriveMCPError, quote_query
 
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
 JOB_TIMEOUT_SECONDS = 2700
@@ -92,7 +92,7 @@ def can_add_to_folder(record: dict) -> bool:
             and bool(record.get("capabilities", {}).get("canAddChildren")))
 
 
-def check_file(credential: DriveCredential, file_id: str, *, max_audio_bytes: int | None = MAX_DIRECT_MCP_BYTES) -> dict:
+def check_file(credential: DriveCredential, file_id: str) -> dict:
     """Report metadata eligibility, not a guarantee of content download."""
     if not _DRIVE_ID.fullmatch(file_id):
         raise ValueError("A valid Google Drive file ID is required")
@@ -116,10 +116,9 @@ def check_file(credential: DriveCredential, file_id: str, *, max_audio_bytes: in
     return {
         "id": record["id"], "name": record["title"], "parent_id": parent_id,
         "drive_id": record.get("sharedDriveId"),
-        "can_download": size is not None and size > 0 and (max_audio_bytes is None or size <= max_audio_bytes),
+        "can_download": size is not None and size > 0,
         "size_bytes": size,
-        "download_blocker": ("mcp_size_limit" if max_audio_bytes == MAX_DIRECT_MCP_BYTES else "cloud_input_size_limit") if size is not None and max_audio_bytes is not None and size > max_audio_bytes else None,
-        "capacity_check_required": max_audio_bytes is None,
+        "capacity_check_required": True,
         "download_verified": False,
         "can_save_transcript": can_add_to_folder(parent),
     }

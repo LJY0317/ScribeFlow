@@ -3,7 +3,8 @@ import time
 from pathlib import Path
 import unittest
 from contextlib import nullcontext
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import ANY, Mock, patch
 
 from scribeflow.cloud_worker import main, run_job
 from scribeflow.cloud_grant import ConnectionRevoked, ConnectionCheckFailed
@@ -58,6 +59,7 @@ class CloudWorkerTests(unittest.TestCase):
                 keywords=("Kubernetes", "OAuth"), prompt="Technical discussion",
                 language="en", replace_existing=True, output_format="md",
                 transcript_file_id="text_" + "b" * 25, authorization_check=check,
+                binary_transfer=ANY,
             )
             self.assertFalse(private.exists())
 
@@ -149,33 +151,34 @@ class CloudWorkerTests(unittest.TestCase):
                 self.assertEqual(main(), 1)
             self.assertNotIn("API KEY SECRET", "".join(str(c) for c in stream.write.call_args_list))
 
-    def test_remote_transfer_is_explicit_and_uses_bound_job_credential(self):
-        credential = object()
-        check = Mock()
-        with patch.dict(os.environ, {**self.env, "SCRIBEFLOW_REMOTE_TRANSFER": "official-cli",
-                                     "SCRIBEFLOW_GWSCLI_PROFILES": '{"google-user":"native-profile"}'}, clear=True), \
-             patch("scribeflow.cloud_worker._job_authorization", return_value=nullcontext(check)), \
+    def test_every_account_uses_its_connection_for_the_cli_transfer(self):
+        from scribeflow.drive_mcp import DriveMCP, DriveMCPError
+        credential = SimpleNamespace(access_token="synthetic")
+        with patch.dict(os.environ, self.env, clear=True), \
+             patch("scribeflow.cloud_worker._job_authorization", return_value=nullcontext(Mock())), \
              patch("scribeflow.cloud_worker.DriveCredential.open", return_value=credential), \
-             patch("scribeflow.cloud_worker.CloudWorkspaceTransfer") as transfer, \
              patch("scribeflow.cloud_worker.transcribe_drive", return_value={"ok": True}) as transcribe:
             self.assertTrue(run_job()["ok"])
+            self.assertIs(transcribe.call_args.args[0], credential)
             private = transcribe.call_args.args[2]
-            transfer.assert_called_once_with(credential, self.audio_id, private, Path("/profile/native-profile"))
-            self.assertIs(transcribe.call_args.kwargs["binary_transfer"], transfer.return_value)
             self.assertFalse(private.exists())
+            # A Worker without a real scratch disk stops before the CLI or inference.
+            drive = DriveMCP(credential, binary_transfer=transcribe.call_args.kwargs["binary_transfer"])
+            with patch("subprocess.run") as cli, self.assertRaises(DriveMCPError):
+                drive.download_to({"id": self.audio_id, "fileSize": "1", "etag": "e"}, private / "audio")
+            cli.assert_not_called()
 
-    def test_unenrolled_account_uses_only_its_own_direct_mcp_grant(self):
-        credential = object()
-        check = Mock()
-        with patch.dict(os.environ, {**self.env, "SCRIBEFLOW_REMOTE_TRANSFER": "official-cli",
-                                     "SCRIBEFLOW_GWSCLI_PROFILES": '{"other-user":"native-profile"}'}, clear=True), \
-             patch("scribeflow.cloud_worker._job_authorization", return_value=nullcontext(check)), \
-             patch("scribeflow.cloud_worker.DriveCredential.open", return_value=credential), \
-             patch("scribeflow.cloud_worker.CloudWorkspaceTransfer") as transfer, \
-             patch("scribeflow.cloud_worker.transcribe_drive", return_value={"ok": True}) as transcribe:
-            self.assertTrue(run_job()["ok"])
-            transfer.assert_not_called()
-            self.assertNotIn("binary_transfer", transcribe.call_args.kwargs)
+    def test_failure_code_names_the_failed_stage(self):
+        from scribeflow.drive_mcp import DriveMCPError
+        for reason, code in (("workspace_cli_unavailable", "google_workspace_cli_unavailable"),
+                             ("workspace_cli_transfer_error", "google_workspace_cli_error"),
+                             ("scratch_capacity", "cloud_scratch_capacity"),
+                             ("provider_internal_error", "google_mcp_error")):
+            with self.subTest(reason=reason), \
+                 patch("scribeflow.cloud_worker.run_job", side_effect=DriveMCPError("safe", reason=reason)), \
+                 patch("scribeflow.cloud_worker._publish_result") as publish, patch("sys.stdout"), patch("sys.stderr"):
+                self.assertEqual(main(), 1)
+                self.assertIn(code, str(publish.call_args))
 
     def test_result_record_failure_does_not_invalidate_saved_transcript(self):
         file_id = "text_" + "a" * 25

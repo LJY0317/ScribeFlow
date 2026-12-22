@@ -1,5 +1,8 @@
 """Google Drive's official stateless MCP client (no Drive REST fallback).
 
+Search, metadata and writes use MCP. File contents use the official Workspace
+CLI with the same connection token; see drive_transfer.
+
 The pinned FastMCP SDK already implements the 2026-07-28 protocol and
 server-driven form elicitation. Keep auth, approval presentation and execution
 location outside this data-access boundary.
@@ -8,7 +11,6 @@ location outside this data-access boundary.
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import json
 from dataclasses import dataclass
@@ -18,9 +20,6 @@ from pathlib import Path
 DRIVE_MCP_URL = "https://drivemcp.googleapis.com/mcp/v1"
 PROTOCOL_VERSION = "2026-07-28"
 _MIB = 1024 * 1024
-# The official endpoint rejected real audio >10 MB on 2026-12-07.
-# Use a conservative decimal-byte bound until the exact boundary is verified.
-MAX_DIRECT_MCP_BYTES = 10_000_000
 
 
 class DriveMCPError(RuntimeError):
@@ -60,10 +59,6 @@ class DriveApprovalChallenge(DriveApprovalRequired):
         self.document_version = None
 
 
-class DriveDownloadTooLarge(DriveMCPError):
-    """The direct official MCP endpoint cannot return this blob."""
-
-
 def quote_query(value: str) -> str:
     return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
@@ -92,7 +87,8 @@ class DriveMCP:
                  defer_approval=False, approval_reply=None, authorization_check=None):
         self.credential = credential
         self.elicitation_handler = elicitation_handler
-        self.binary_transfer = binary_transfer
+        from .drive_transfer import WorkspaceTransfer
+        self.binary_transfer = binary_transfer or WorkspaceTransfer()
         self.defer_approval = defer_approval
         self.approval_reply = approval_reply
         self.authorization_check = authorization_check
@@ -210,60 +206,20 @@ class DriveMCP:
             args["pageToken"] = page_token
         return self.call("list_shared_drives", args)
 
-    def _download_content(self, record: dict) -> str:
+    def _transfer(self, method: str, *args):
+        if self.authorization_check is not None:
+            self.authorization_check()
+        from .drive_transfer import DriveTransferError
         try:
-            size = int(record["fileSize"])
-            if size < 0:
-                raise ValueError
-        except (KeyError, TypeError, ValueError):
-            raise DriveMCPError("Blob file size is required for bounded download", reason="invalid_metadata") from None
-        if size > MAX_DIRECT_MCP_BYTES:
-            raise DriveDownloadTooLarge("Google Drive MCP direct download is limited to 10 MB; a validated official large-file transfer path is required", reason="download_size_limit")
-        args = {"fileId": record["id"]}
-        # An SSE event can contain both the structured object and its JSON-text
-        # representation. Size this transport limit from the declared blob size.
-        encoded_size = 4 * ((size + 2) // 3)
-        result = self.call("download_file_content", args, response_limit=2 * encoded_size + _MIB)
-        content = result.get("content")
-        if result.get("id") != record["id"] or not isinstance(content, str):
-            raise DriveMCPError("Unexpected downloaded file ID or content", reason="invalid_response")
-        if len(content) != encoded_size:
-            raise DriveMCPError("Downloaded file size does not match metadata", reason="download_integrity_error")
-        return content
+            return getattr(self.binary_transfer, method)(self, *args)
+        except DriveTransferError as exc:
+            raise DriveMCPError(str(exc), reason=exc.reason) from None
 
     def download_to(self, record: dict, destination: Path) -> str:
-        if self.binary_transfer is not None:
-            if self.authorization_check is not None:
-                self.authorization_check()
-            from .drive_transfer import DriveTransferError
-            try:
-                return self.binary_transfer.download(self, record, destination)
-            except DriveTransferError as exc:
-                raise DriveMCPError(str(exc)) from None
-        content = self._download_content(record)
-        digest = hashlib.sha256()
-        size = 0
-        # Do not allocate a second full-size binary buffer. Caller owns the
-        # private temporary directory and its cleanup on all failures.
-        with destination.open("wb") as output:
-            for start in range(0, len(content), _MIB):
-                chunk = base64.b64decode(content[start:start + _MIB], validate=True)
-                output.write(chunk)
-                digest.update(chunk)
-                size += len(chunk)
-        if size != int(record["fileSize"]):
-            raise DriveMCPError("Decoded file size does not match metadata")
-        return digest.hexdigest()
+        return self._transfer("download", record, destination)
 
     def read_blob(self, record: dict) -> bytes:
-        content = self._download_content(record)
-        try:
-            data = base64.b64decode(content, validate=True)
-        except ValueError:
-            raise DriveMCPError("Invalid base64 in Drive download", reason="download_integrity_error") from None
-        if len(data) != int(record["fileSize"]):
-            raise DriveMCPError("Decoded file size does not match metadata", reason="download_integrity_error")
-        return data
+        return self._transfer("read_blob", record)
 
     def create_text(self, parent_id: str, name: str, data: bytes, mime_type: str) -> dict:
         result = self.call("create_file", {

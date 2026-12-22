@@ -257,8 +257,6 @@ class CloudGatewayTests(unittest.TestCase):
         server = self.server(
             SCRIBEFLOW_DRIVE_JOB_KEY=key,
             SCRIBEFLOW_GOOGLE_ADDITIONAL_EMAILS="second@example.com third@example.com",
-            SCRIBEFLOW_REMOTE_TRANSFER="official-cli",
-            SCRIBEFLOW_GWSCLI_PROFILES='{"google-0":"native-profile","google-1":"second-profile"}',
         )
         file_id = "audio_" + "a" * 26
         submitted = {"status": "submitted", "operation": "existing-test-operation"}
@@ -285,7 +283,7 @@ class CloudGatewayTests(unittest.TestCase):
                         self.assertEqual(result.structured_content, submitted)
                         check_file.assert_called_once()
                         self.assertEqual(check_file.call_args.args[0].access_token, grant.token)
-                        self.assertEqual(check_file.call_args.kwargs, {"max_audio_bytes": None} if index < 2 else {})
+                        self.assertEqual(check_file.call_args.kwargs, {})
                         launch.assert_called_once()
                         self.assertEqual(launch.call_args.kwargs["owner"], subject)
                         self.assertTrue(launch.call_args.kwargs["reuse_only"])

@@ -15,14 +15,14 @@ inventory="$(python3 "$(dirname "$0")/cloud-run-resources.py" inventory)"
 echo "ScribeFlow removal targets in project $GCP_PROJECT (all regions):"
 while IFS='|' read -r kind location name image detail worker_region job; do
   case "$kind" in
-    gateway|worker|registry|profile) printf -- '- %s %s (%s)\n' "$kind" "$name" "$location" ;;
+    gateway|worker|registry|tools) printf -- '- %s %s (%s)\n' "$kind" "$name" "$location" ;;
     external-worker) printf -- '- External Worker %s (%s): preserved\n' "$name" "$location" ;;
   esac
 done <<< "$inventory"
 cat <<EOF
 Also removes app-owned resources if present:
 - Firestore database scribeflow-oauth (including OAuth login state)
-- Dedicated native profile bucket(s) listed above, including all object versions
+- Private Workspace CLI bucket listed above (contains no user data)
 - Secret Manager secrets scribeflow-google-client-secret, scribeflow-oauth-seed,
   scribeflow-drive-job-key, scribeflow-remote-google-client-secret,
   scribeflow-cli-desktop-config, and legacy scribeflow-mcp-access-token
@@ -58,10 +58,9 @@ while IFS='|' read -r kind location name image detail worker_region job; do
     gcloud run jobs delete "$name" --project="$GCP_PROJECT" --region="$location" --quiet
   fi
 done <<< "$inventory"
-# Only the dedicated, project-owned profile buckets in the confirmed inventory.
-# The live Worker has stopped; no other Run service/job mounts these buckets.
+# Only the application-named bucket confirmed to belong to this project.
 while IFS='|' read -r kind location name rest; do
-  if [[ "$kind" == profile ]]; then
+  if [[ "$kind" == tools ]]; then
     gcloud storage rm --recursive "gs://$name" --project="$GCP_PROJECT" --quiet
   fi
 done <<< "$inventory"

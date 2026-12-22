@@ -83,8 +83,13 @@ case "$1 $2 $3" in
             echo '[]'
         fi ;;
     "artifacts repositories list") cat "$FAKE_REPOSITORIES" ;;
-    "storage buckets list") echo '[{"name":"example-profile"}]' ;;
-    "storage rm --recursive") : ;;
+    "storage buckets list")
+        if [ "${FAKE_TOOLS_BUCKET:-}" = 1 ]; then echo '[{"name":"example-project-scribeflow-tools"}]'; else echo '[]'; fi ;;
+    "storage buckets describe") echo '{"uniform_bucket_level_access":true,"public_access_prevention":"enforced"}' ;;
+    "storage objects describe")
+        if [ "${FAKE_CLI_MISSING:-}" = 1 ]; then exit 1; fi
+        echo '{"size":"12050583"}' ;;
+    "storage buckets create"|"storage buckets add-iam-policy-binding"|"storage cp --no-clobber"|"storage rm --recursive") : ;;
     "artifacts docker images"|"artifacts repositories list-cleanup-policies") echo '[]' ;;
     "logging buckets describe") echo 'retentionDays: 30' ;;
     "run services delete"|"run jobs delete")
@@ -94,7 +99,7 @@ case "$1 $2 $3" in
         case "$*" in
             *--format=json*)
                 if [ "${FAKE_WORKER_MISMATCH:-}" = 1 ]; then image=old-worker; else image=old-gateway; fi
-                printf '{"spec":{"template":{"spec":{"template":{"spec":{"containers":[{"image":"%s"}]}}}}},"status":{"conditions":[{"type":"Ready","status":"True"}]}}\n' "$image" ;;
+                printf '{"spec":{"template":{"spec":{"template":{"spec":{"containers":[{"image":"%s","env":[{"name":"SCRIBEFLOW_SCRATCH_DIR","value":"/scratch"}]}]}}}}},"status":{"conditions":[{"type":"Ready","status":"True"}]}}\n' "$image" ;;
             *) echo old-worker ;;
         esac ;;
     "run revisions describe")
@@ -223,12 +228,14 @@ esac
                 result = subprocess.run(command+[gate,previous,candidate], env=env, capture_output=True, text=True)
                 self.assertEqual(result.returncode == 0, allowed, result.stderr)
 
-    def test_default_updates_only_images_at_existing_regions(self):
+    def test_default_updates_images_and_cli_pin_at_existing_regions(self):
         result, calls = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
+        sha = json.loads((SCRIPTS / "gwscli-release.json").read_text())["sha256"]
+        pin = f"--update-env-vars=SCRIBEFLOW_GWSCLI_SHA256={sha}"
         self.assertEqual([c for c in calls if " update " in c], [
-            f"run jobs update scribeflow-transcribe --image {IMAGE} --project=example-project --region=us-central1",
-            f"run services update scribeflow-mcp --image {IMAGE} --project=example-project --region=asia-northeast3",
+            f"run jobs update scribeflow-transcribe --image {IMAGE} {pin} --project=example-project --region=us-central1",
+            f"run services update scribeflow-mcp --image {IMAGE} {pin} --project=example-project --region=asia-northeast3",
         ])
         self.assertNotIn("private@example.org", result.stdout)
         self.assertNotIn("private-secret", result.stdout)
@@ -276,33 +283,27 @@ esac
         self.assertIn("--region=asia-northeast3", calls[0])
         self.assertIn("differs from the existing Gateway target", result.stderr)
 
-    def test_native_profile_preflight_reads_only_the_selected_private_bucket(self):
-        with patch.dict(os.environ, {
-                "GCP_PROJECT": "example-project",
-                "SCRIBEFLOW_PROFILE_BUCKET": "example-profile",
-                "SCRIBEFLOW_REMOTE_TRANSFER": "official-cli",
-                "SCRIBEFLOW_GWSCLI_PROFILES": '{"owner-a":"native-profile"}',
-        }):
-            spec = importlib.util.spec_from_file_location("resources", SCRIPTS / "cloud-run-resources.py")
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            good = {"name": "example-profile", "uniform_bucket_level_access": True,
-                    "public_access_prevention": "enforced"}
-            with patch.object(module, "query", side_effect=[[{"name": "example-profile"}], good]) as query:
-                self.assertEqual(module.native_profile_config(), {"owner-a": Path("/profile/native-profile")})
-                self.assertEqual([call.args for call in query.call_args_list], [
-                    ("storage", "buckets", "list"),
-                    ("storage", "buckets", "describe", "gs://example-profile"),
-                ])
-            for metadata in ({**good, "public_access_prevention": "inherited"},
-                             {**good, "uniform_bucket_level_access": False}):
-                with patch.object(module, "query", side_effect=[[{"name": "example-profile"}], metadata]):
-                    with self.assertRaises(SystemExit):
-                        module.native_profile_config()
-            with patch.object(module, "query", return_value=[]) as query:
-                with self.assertRaises(SystemExit):
-                    module.native_profile_config()
-                query.assert_called_once_with("storage", "buckets", "list")
+    def test_cli_release_is_stored_privately_before_images_change(self):
+        checker = self.scripts / "check-gwscli-release.py"
+        checker.write_text("import pathlib, sys\npathlib.Path(sys.argv[2]).write_bytes(b'reviewed')\n")
+        result, calls = self.run_script(FAKE_CLI_MISSING="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        create = next(i for i, c in enumerate(calls) if c.startswith("storage buckets create "))
+        copy = next(i for i, c in enumerate(calls) if c.startswith("storage cp --no-clobber "))
+        update = next(i for i, c in enumerate(calls) if c.startswith("run jobs update "))
+        self.assertLess(create, copy)
+        self.assertLess(copy, update)
+        self.assertIn("--public-access-prevention", calls[create])
+        self.assertEqual(sum("--role=roles/storage.objectViewer" in c for c in calls), 2)
+        # An existing copy needs no Google download, even after a new release.
+        checker.write_text("raise SystemExit('upstream changed')\n")
+        result, calls = self.run_script(FAKE_TOOLS_BUCKET="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any(c.startswith(("storage cp ", "storage buckets create ")) for c in calls))
+        # An unavailable reviewed release stops before either image is changed.
+        result, calls = self.run_script(FAKE_CLI_MISSING="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any(" update " in c for c in calls))
 
     def test_prune_preserves_current_tagged_and_recent_resources(self):
         from datetime import datetime, timedelta, timezone
@@ -357,30 +358,21 @@ esac
         gateway["containers"][0]["image"] = IMAGE
         gateway["containers"][0]["env"] = [
             {"name": "SCRIBEFLOW_GOOGLE_EMAIL", "value": "owner@example.org"},
-            {"name": "SCRIBEFLOW_GWSCLI_PROFILES", "value": '{"owner":"native-profile"}'},
         ]
         worker = self.worker("scribeflow-transcribe", "us-central1")
         ws = module.worker_spec(worker)
         ws["containers"][0]["image"] = IMAGE
-        ws["containers"][0]["env"].append({"name":"SCRIBEFLOW_REMOTE_TRANSFER","value":"official-cli"})
-        ws["containers"][0]["volumeMounts"] = [{"name":"profile","mountPath":"/profile"}]
-        ws["volumes"] = [{"name":"profile","csi":{"volumeAttributes":{"bucketName":"example-profile"}}}]
         execution = {"metadata":{"name":"finished"}, "status":{"completionTime":"2026-01-01T00:00:00Z"}}
-        metadata = {"name":"example-profile","uniform_bucket_level_access":True,
-                    "public_access_prevention":"enforced","soft_delete_policy":{"retentionDurationSeconds":"0"}}
         def lookup(*args):
             key = args[:3]
             if key == ("run","jobs","describe"): return worker
-            if key == ("storage","buckets","list"): return [{"name":"example-profile"}]
-            if key == ("storage","buckets","describe"): return metadata
             if key == ("run","services","list"): return [self.service]
             if key == ("run","jobs","list"): return [worker]
             if key == ("run","jobs","executions"): return [execution]
             raise AssertionError(args)
         with patch.object(module, "selected_target", return_value=(self.service,"us-central1","scribeflow-transcribe",IMAGE)), \
              patch.object(module, "query", side_effect=lookup), \
-             patch.object(module, "mutate") as mutate, \
-             patch.object(module.subprocess, "check_output", return_value="gs://example-profile/native-profile/state#1\n"):
+             patch.object(module, "mutate") as mutate:
             module.disconnect_all()
             mutate.assert_not_called()
             module.disconnect_all(True)
@@ -388,7 +380,6 @@ esac
                 ("run","services","update","scribeflow-mcp","--region=asia-northeast3","--ingress=internal"),
                 ("run","jobs","executions","delete","finished","--region=us-central1"),
                 ("firestore","bulk-delete","--database=scribeflow-oauth"),
-                ("storage","rm","--all-versions","gs://example-profile/**"),
             ])
             mutate.reset_mock()
             gateway["containers"][0]["env"].append(
@@ -418,7 +409,7 @@ esac
         self.assertIn("No legacy Artifact Registry", result.stdout)
         self.assertNotIn("another-job", result.stdout)
         self.assertNotIn("existing-user-key", result.stdout)
-        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(calls), 5)
         self.assertFalse(any(call.startswith("artifacts ") for call in calls))
 
     def test_uninstall_preview_finds_leftover_workers_without_gateway(self):
@@ -432,7 +423,7 @@ esac
         self.assertNotIn("another-job", result.stdout)
         self.assertNotIn("another-repo", result.stdout)
         self.assertIn("Dry-run only", result.stdout)
-        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(calls), 5)
         self.assertTrue(all(" list " in call for call in calls))
 
     def test_uninstall_apply_removes_owned_resources_in_actual_regions(self):
@@ -451,33 +442,19 @@ esac
         self.assertFalse(any(c.startswith("secrets delete existing-user-key ") for c in calls))
         self.assertFalse(any("secrets versions access" in c for c in calls))
 
-    def test_uninstall_discovers_and_removes_dedicated_native_profile_bucket(self):
-        workers = json.loads(self.workers.read_text())
-        spec = workers[0]["spec"]["template"]["spec"]["template"]["spec"]
-        spec["volumes"] = [{"name": "profile", "csi": {"volumeAttributes": {
-            "bucketName": "example-profile"}}}]
-        spec["containers"][0]["volumeMounts"] = [{"name": "profile", "mountPath": "/profile"}]
-        spec["containers"][0]["env"].append(
-            {"name": "SCRIBEFLOW_REMOTE_TRANSFER", "value": "official-cli"})
-        self.workers.write_text(json.dumps(workers))
-        preview, calls = self.run_script("uninstall-cloud-run.sh")
+    def test_uninstall_removes_only_the_owned_tools_bucket_after_workers(self):
+        preview, calls = self.run_script("uninstall-cloud-run.sh", FAKE_TOOLS_BUCKET="1")
         self.assertEqual(preview.returncode, 0, preview.stderr)
-        self.assertIn("profile example-profile", preview.stdout)
+        self.assertIn("tools example-project-scribeflow-tools", preview.stdout)
         self.assertFalse(any(c.startswith("storage rm ") for c in calls))
+        result, calls = self.run_script("uninstall-cloud-run.sh", "--apply", FAKE_TOOLS_BUCKET="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deletion = "storage rm --recursive gs://example-project-scribeflow-tools --project=example-project --quiet"
+        self.assertGreater(calls.index(deletion), max(i for i, c in enumerate(calls)
+                                                      if c.startswith("run jobs delete ")))
         result, calls = self.run_script("uninstall-cloud-run.sh", "--apply")
         self.assertEqual(result.returncode, 0, result.stderr)
-        deletion = "storage rm --recursive gs://example-profile --project=example-project --quiet"
-        self.assertIn(deletion, calls)
-        self.assertGreater(calls.index(deletion), max(i for i,c in enumerate(calls)
-                            if c.startswith("run jobs delete ")))
-        # An unrelated Job sharing the bucket must stop removal before writes.
-        other = workers[-1]["spec"]["template"]["spec"]["template"]["spec"]
-        other["volumes"] = spec["volumes"]
-        self.workers.write_text(json.dumps(workers))
-        blocked, calls = self.run_script("uninstall-cloud-run.sh", "--apply")
-        self.assertNotEqual(blocked.returncode, 0)
-        self.assertIn("also mounted", blocked.stderr)
-        self.assertFalse(any(" delete " in c or c.startswith("storage rm ") for c in calls))
+        self.assertFalse(any(c.startswith("storage rm ") for c in calls))
 
     def test_uninstall_discovery_or_worker_deletion_failure_stops_shared_cleanup(self):
         for failure in ("FAKE_INVENTORY_FAILURE", "FAKE_DELETE_FAILURE"):

@@ -12,7 +12,6 @@ from urllib.parse import urlsplit
 
 from .cache import download_workspace
 from .drive_mcp import DriveMCP, DriveMCPError, quote_query
-from .drive_transfer import LocalWorkspaceTransfer
 from .engine import SUPPORTED_AUDIO_SUFFIXES
 from .models import configured_model
 from .provenance import can_upgrade_transcript, source_fingerprint, transcript_model
@@ -68,8 +67,7 @@ async def interactive_approval(message, response_type, params, context):
 
 
 def local_drive() -> DriveMCP:
-    return DriveMCP(LocalDriveCredential(), elicitation_handler=interactive_approval,
-                    binary_transfer=LocalWorkspaceTransfer.configured())
+    return DriveMCP(LocalDriveCredential(), elicitation_handler=interactive_approval)
 
 
 def folder_id(value: str) -> str:

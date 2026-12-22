@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -129,6 +130,8 @@ def rollout_plan(expected=None):
     if not any(c.get("type") == "Ready" and c.get("status") == "True"
                for c in worker.get("status", {}).get("conditions", [])):
         sys.exit("Worker is not confirmed ready; no update allowed.")
+    if not any(e.get("name") == "SCRIBEFLOW_SCRATCH_DIR" for e in containers[0].get("env", [])):
+        sys.exit("The Worker needs a scratch disk; run deploy-cloud-run.sh --reconfigure instead.")
     revision = query("run", "revisions", "describe", current, f"--region={gateway_region}")
     digest = revision.get("status", {}).get("imageDigest", "")
     if (revision.get("metadata", {}).get("name") != current
@@ -142,60 +145,56 @@ def rollout_plan(expected=None):
     print("Read-only preflight only. Registry availability and actual rollback remain to be verified.")
 
 
-def native_profile_config():
-    """Validate the operator-selected, existing private profile store."""
-    bucket = os.environ.get("SCRIBEFLOW_PROFILE_BUCKET", "")
-    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]", bucket):
-        sys.exit("Set SCRIBEFLOW_PROFILE_BUCKET to the dedicated existing profile bucket name.")
-    # Reuse the runtime parser, without importing or opening credential files.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-    from scribeflow.cloud_transfer import configured_native_profiles
-    try:
-        if os.environ.get("SCRIBEFLOW_REMOTE_TRANSFER") != "official-cli":
-            raise ValueError
-        profiles = configured_native_profiles()
-    except ValueError:
-        sys.exit("Set SCRIBEFLOW_REMOTE_TRANSFER=official-cli and a valid SCRIBEFLOW_GWSCLI_PROFILES mapping.")
-    if not profiles:
-        sys.exit("At least one authorized native CLI profile is required.")
-    owned = query("storage", "buckets", "list")
-    if not any(b.get("name") == bucket for b in owned):
-        sys.exit("Profile bucket must belong to the selected Cloud project.")
+def tools_bucket():
+    """Application-owned private bucket holding only the reviewed Workspace CLI."""
+    return f"{PROJECT}-scribeflow-tools"
+
+
+def owned_tools_bucket():
+    # Bucket names are global: never use or delete another project's bucket.
+    return any(b.get("name") == tools_bucket() for b in query("storage", "buckets", "list"))
+
+
+def gwscli_release():
+    return json.loads(Path(__file__).with_name("gwscli-release.json").read_text())
+
+
+def pin_gwscli(location):
+    """Store the reviewed official CLI privately under its own SHA-256.
+
+    Google publishes only the latest version at one mutable URL. Older objects
+    remain for rollback, and a stored release needs no further upstream access.
+    """
+    release = gwscli_release()
+    bucket = tools_bucket()
+    if not owned_tools_bucket():
+        mutate("storage", "buckets", "create", "gs://" + bucket, f"--location={location}",
+               "--uniform-bucket-level-access", "--public-access-prevention")
     metadata = query("storage", "buckets", "describe", "gs://" + bucket)
-    if (metadata.get("name") != bucket
-            or metadata.get("uniform_bucket_level_access") is not True
+    if (metadata.get("uniform_bucket_level_access") is not True
             or metadata.get("public_access_prevention") != "enforced"):
-        sys.exit("Profile bucket must enforce uniform access and public access prevention.")
-    print(f"Private profile bucket: {bucket}")
-    print(f"Configured native profile count: {len(profiles)}")
-    print("No credentials or profile contents read.")
-    return profiles
-
-
-def profile_buckets(spec):
-    return {v["csi"]["volumeAttributes"]["bucketName"]
-            for v in spec.get("volumes", [])
-            if v.get("csi", {}).get("volumeAttributes", {}).get("bucketName")}
+        sys.exit("The ScribeFlow tools bucket must be private with uniform access.")
+    target = f"gs://{bucket}/gwscli/linux-x86_64/{release['sha256']}"
+    stored = subprocess.run(["gcloud", "storage", "objects", "describe", target,
+                             f"--project={PROJECT}", "--format=json"], capture_output=True, text=True)
+    if stored.returncode:
+        with tempfile.TemporaryDirectory(prefix="scribeflow-cli-") as directory:
+            path = Path(directory) / "gwscli"
+            subprocess.run([sys.executable, str(Path(__file__).with_name("check-gwscli-release.py")),
+                            "--download", str(path)], check=True)
+            mutate("storage", "cp", "--no-clobber", str(path), target)
+    elif int(json.loads(stored.stdout)["size"]) != release["size"]:
+        sys.exit("The stored Workspace CLI does not match the reviewed release.")
+    for name in ("scribeflow-worker", "scribeflow-gateway"):
+        mutate("storage", "buckets", "add-iam-policy-binding", "gs://" + bucket,
+               f"--member=serviceAccount:{name}@{PROJECT}.iam.gserviceaccount.com",
+               "--role=roles/storage.objectViewer")
+    print(f"Reviewed Workspace CLI {release['version']} available to the Gateway and Worker.")
 
 
 def worker_spec(worker):
     spec = worker["spec"]["template"]["spec"]
     return spec.get("template", {}).get("spec", spec)
-
-
-def native_bucket(spec):
-    container = spec["containers"][0]
-    env = {item["name"]: item.get("value") for item in container.get("env", [])}
-    if env.get("SCRIBEFLOW_REMOTE_TRANSFER") != "official-cli":
-        return None
-    mounts = {m["name"] for m in container.get("volumeMounts", [])
-              if m.get("mountPath") == "/profile"}
-    buckets = {v["csi"]["volumeAttributes"]["bucketName"]
-               for v in spec.get("volumes", []) if v["name"] in mounts
-               and v.get("csi", {}).get("volumeAttributes", {}).get("bucketName")}
-    if len(buckets) != 1:
-        sys.exit("Native profile mount is ambiguous; inspect before uninstalling.")
-    return buckets.pop()
 
 
 def inventory():
@@ -209,8 +208,6 @@ def inventory():
                      service.get("status", {}).get("latestReadyRevisionName", ""),
                      worker_region, job))
     workers = query("run", "jobs", "list")
-    native_buckets = set()
-    owned_workers = set()
     for worker in workers:
         name = worker["metadata"]["name"]
         location = region(worker)
@@ -229,31 +226,8 @@ def inventory():
         )
         rows.append(("worker" if owned else "external-worker", location,
                      name, container["image"], secret if owned else ""))
-        if owned:
-            owned_workers.add((location, name))
-            if bucket := native_bucket(spec):
-                native_buckets.add(bucket)
-    # The installation contract requires a dedicated profile bucket. An
-    # explicit bucket also permits resuming after a Worker was already removed.
-    explicit_bucket = os.environ.get("SCRIBEFLOW_PROFILE_BUCKET")
-    if explicit_bucket:
-        if native_buckets and explicit_bucket not in native_buckets:
-            sys.exit("Explicit profile bucket differs from the Worker mount.")
-        native_buckets.add(explicit_bucket)
-    if native_buckets:
-        owned_buckets = {b["name"] for b in query("storage", "buckets", "list")}
-        if not native_buckets <= owned_buckets:
-            sys.exit("Profile bucket must belong to the selected Cloud project.")
-        other_mounts = set()
-        for worker in workers:
-            if (region(worker), worker["metadata"]["name"]) not in owned_workers:
-                other_mounts.update(profile_buckets(worker_spec(worker)))
-        for service in query("run", "services", "list"):
-            if service["metadata"]["name"] != SERVICE:
-                other_mounts.update(profile_buckets(service["spec"]["template"]["spec"]))
-        if native_buckets & other_mounts:
-            sys.exit("Profile bucket is also mounted by another service or job; remove its ScribeFlow profiles separately.")
-        rows.extend(("profile", "storage", bucket) for bucket in sorted(native_buckets))
+    if owned_tools_bucket():
+        rows.append(("tools", "storage", tools_bucket()))
     # Standard GHCR installations need not enable Artifact Registry at all.
     # Do not trigger API activation during a read-only inventory.
     enabled = query("services", "list", "--enabled",
@@ -320,41 +294,17 @@ def disconnect_all(apply=False):
     env = {e["name"]: e.get("value", "") for e in spec["containers"][0].get("env", [])}
     if not env.get("SCRIBEFLOW_GOOGLE_EMAIL") or env.get("SCRIBEFLOW_GOOGLE_ADDITIONAL_EMAILS", "").strip():
         sys.exit("Full-account reset requires an explicitly single-owner deployment.")
-    if os.environ.get("SCRIBEFLOW_PROFILE_BUCKET"):
-        sys.exit("Disconnect uses the deployed profile mount, not an override.")
     worker = query("run", "jobs", "describe", job, f"--region={worker_region}")
     ws = worker_spec(worker)
     if (ws.get("serviceAccountName") != f"scribeflow-worker@{PROJECT}.iam.gserviceaccount.com"
             or spec.get("serviceAccountName") != f"scribeflow-gateway@{PROJECT}.iam.gserviceaccount.com"
             or ws["containers"][0]["image"] != image):
         sys.exit("Unexpected deployment identity or incompatible images.")
-    bucket = native_bucket(ws)
-    if bucket is not None:
-        profile_map = json.loads(env.get("SCRIBEFLOW_GWSCLI_PROFILES") or "{}")
-        if not isinstance(profile_map, dict) or len(profile_map) != 1:
-            sys.exit("Full-account reset requires one enrolled profile.")
-        if not any(b["name"] == bucket for b in query("storage", "buckets", "list")):
-            sys.exit("Profile bucket must belong to the selected project.")
-        metadata = query("storage", "buckets", "describe", "gs://" + bucket)
-        if (metadata.get("name") != bucket or not metadata.get("uniform_bucket_level_access")
-                or metadata.get("public_access_prevention") != "enforced"
-                or int(metadata.get("soft_delete_policy", {}).get("retentionDurationSeconds", -1)) != 0):
-            sys.exit("Profile bucket must be private with soft delete disabled for immediate reset.")
-        for other in query("run", "services", "list"):
-            if (region(other), other["metadata"]["name"]) != (gateway_region, SERVICE):
-                if bucket in profile_buckets(other["spec"]["template"]["spec"]):
-                    sys.exit("Profile bucket is shared by another service.")
-        for other in query("run", "jobs", "list"):
-            if (region(other), other["metadata"]["name"]) != (worker_region, job):
-                if bucket in profile_buckets(worker_spec(other)):
-                    sys.exit("Profile bucket is shared by another job.")
     require_idle_worker(worker_region, job)
     print("Account-wide reset only: disconnect ALL hosts and revoke the Google account grant first.")
-    print(f"Keep {SERVICE}, {job}, app configuration, dedicated DB and profile bucket.")
+    print(f"Keep {SERVICE}, {job}, app configuration, and dedicated DB.")
     print("Remove all documents in the app-only scribeflow-oauth database, including old OAuth namespaces; remove completed execution records.")
-    if bucket:
-        print(f"Remove all object versions inside dedicated gs://{bucket}; keep the bucket.")
-    print("Keep the Gateway private until the account is enrolled again. No Drive files are modified.")
+    print("Keep the Gateway private until the account is connected again. No Drive files are modified.")
     if not apply:
         print("Dry-run only. Use disconnect-all --apply --google-grant-revoked after the actual user revocation.")
         return
@@ -367,15 +317,7 @@ def disconnect_all(apply=False):
             sys.exit("Execution became active; Gateway remains private.")
         mutate("run", "jobs", "executions", "delete", execution["metadata"]["name"], f"--region={worker_region}")
     mutate("firestore", "bulk-delete", "--database=scribeflow-oauth")
-    if bucket:
-        # List metadata only, never read profile contents. Avoid rm's
-        # no-match failure on an already empty store.
-        objects = subprocess.check_output(
-            ["gcloud", "storage", "ls", "--recursive", "--all-versions", "gs://" + bucket + "/",
-             f"--project={PROJECT}"], text=True)
-        if any(line.startswith("gs://") and not line.endswith(":") for line in objects.splitlines()):
-            mutate("storage", "rm", "--all-versions", "gs://" + bucket + "/**")
-    print("Dedicated account state reset. Gateway remains private; re-enroll before reopening.")
+    print("Dedicated account state reset. Gateway remains private; reconnect before reopening.")
 
 
 def prune(apply=False, *, baseline=None, verified_revision=None, keep_revisions=(), registry=False):
@@ -489,8 +431,10 @@ if __name__ == "__main__":
         rollout_plan()
     elif len(sys.argv) == 6 and sys.argv[1] == "rollout-check":
         rollout_plan(sys.argv[2:])
-    elif sys.argv[1:] == ["native-profile-config"]:
-        native_profile_config()
+    elif len(sys.argv) == 3 and sys.argv[1] == "pin-gwscli":
+        pin_gwscli(sys.argv[2])
+    elif sys.argv[1:] == ["gwscli-sha256"]:
+        print(gwscli_release()["sha256"])
     elif sys.argv[1:] == ["inventory"]:
         inventory()
     elif sys.argv[1:] == ["retention"]:
@@ -513,4 +457,4 @@ if __name__ == "__main__":
               verified_revision=options.verified_revision,
               keep_revisions=options.keep_revision, registry=options.registry)
     else:
-        sys.exit("Usage: cloud-run-resources.py release-gate|primary-update-gate CURRENT_IMAGE TARGET_IMAGE|strict-cutover-gate CURRENT_IMAGE TARGET_IMAGE|target|rollout-plan|rollout-check GATEWAY_REGION WORKER_REGION JOB IMAGE|native-profile-config|inventory|retention|require-idle-worker REGION JOB|disconnect-all [--apply --google-grant-revoked]|prune [--apply] [--registry] [--baseline PATH --verified-revision NAME --keep-revision NAME]")
+        sys.exit("Usage: cloud-run-resources.py release-gate|primary-update-gate CURRENT_IMAGE TARGET_IMAGE|strict-cutover-gate CURRENT_IMAGE TARGET_IMAGE|target|rollout-plan|rollout-check GATEWAY_REGION WORKER_REGION JOB IMAGE|pin-gwscli LOCATION|gwscli-sha256|inventory|retention|require-idle-worker REGION JOB|disconnect-all [--apply --google-grant-revoked]|prune [--apply] [--registry] [--baseline PATH --verified-revision NAME --keep-revision NAME]")

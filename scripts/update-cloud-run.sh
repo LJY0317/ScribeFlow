@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Update existing images only; Cloud Run remains the source of configuration.
+# Update the images and their reviewed Workspace CLI; Cloud Run keeps all other configuration.
 set -euo pipefail
 
 : "${GCP_PROJECT:?Set GCP_PROJECT to the existing Cloud project ID}"
@@ -45,13 +45,17 @@ else
   python3 "$(dirname "$0")/cloud-run-resources.py" release-gate
 fi
 python3 "$(dirname "$0")/cloud-run-resources.py" rollout-check "$gateway_region" "$worker_region" "$job" "$gateway_image"
-# These are sequential image-only updates. The strict cutover is permitted only
+python3 "$(dirname "$0")/cloud-run-resources.py" pin-gwscli "$gateway_region"
+cli_sha256="$(python3 "$(dirname "$0")/cloud-run-resources.py" gwscli-sha256)"
+# These are sequential updates. The strict cutover is permitted only
 # when the new Worker rejects old requests before inference. Never auto-rollback.
 gcloud run jobs update "$job" --image "$IMAGE" \
+  --update-env-vars="SCRIBEFLOW_GWSCLI_SHA256=$cli_sha256" \
   --project="$GCP_PROJECT" --region="$worker_region"
 if "$strict_cutover"; then
   python3 "$(dirname "$0")/cloud-run-resources.py" require-idle-worker "$worker_region" "$job"
 fi
 gcloud run services update "$service" --image "$IMAGE" \
+  --update-env-vars="SCRIBEFLOW_GWSCLI_SHA256=$cli_sha256" \
   --project="$GCP_PROJECT" --region="$gateway_region"
-echo "Image update complete. Existing settings and Secret Manager references retained."
+echo "Image update complete. Other settings and Secret Manager references retained."

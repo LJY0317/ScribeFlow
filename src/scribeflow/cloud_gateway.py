@@ -14,7 +14,6 @@ from fastmcp import Context
 
 from .cloud_dedup import DeduplicatingCloudRunJobs, FirestoreJobClaims, DATABASE
 from .cloud_run import _FILE_ID, CloudRunJobs, CloudRunTarget, normalize_transcription_model, normalize_transcription_detail, TranscriptionDetail
-from .cloud_transfer import configured_native_profiles
 from .cloud_publication import CloudPublicationStore, approval_prompt, approval_reply, resume_publication
 from .cloud_grant import GrantCheckpoint
 from .drive_mcp import DriveApprovalChallenge, DriveMCP, PROTOCOL_VERSION
@@ -206,13 +205,7 @@ def create_server():
     backend = DeduplicatingCloudRunJobs(
         jobs, FirestoreJobClaims(os.environ["GOOGLE_CLOUD_PROJECT"], jobs.session),
     )
-    # Only an explicitly enrolled account can request native large-file transfer.
-    # The Worker independently selects the same profile by verified subject.
-    native_profiles = configured_native_profiles()
     default_model = configured_model()
-
-    def transfer_options(token):
-        return {"max_audio_bytes": None} if str(token.claims["sub"]) in native_profiles else {}
 
     # Cloud Run scales to zero. The SDK's default process-local state key
     # would reject an approval returned after a cold start. Derive a distinct
@@ -275,10 +268,7 @@ def create_server():
     async def check_drive_file(file_id: str) -> dict:
         """Check Google MCP metadata eligibility and output folder permissions without downloading or transcribing."""
         token = _require_owner(emails)
-        result = await asyncio.to_thread(check_file, DriveCredential.from_connection(token), file_id, **transfer_options(token))
-        if native_profiles and result.get("download_blocker") == "mcp_size_limit":
-            result["download_blocker"] = "native_profile_required"
-        return result
+        return await asyncio.to_thread(check_file, DriveCredential.from_connection(token), file_id)
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
     async def list_transcriptions(page_token: str = "", scope: Literal["accessible", "owned"] = "accessible",
@@ -351,13 +341,7 @@ def create_server():
         credential = DriveCredential.from_connection(token)
         if not credential.connection_grant:
             raise PermissionError("Missing verified connection binding; reconnect before starting a job")
-        file = await asyncio.to_thread(check_file, credential, file_id, **transfer_options(token))
-        if file.get("download_blocker") == "mcp_size_limit":
-            if native_profiles:
-                raise ValueError("This connected Google account needs its own native Workspace CLI profile for recordings larger than 10 MB")
-            raise ValueError("Google Drive MCP direct download is limited to 10 MB; configure a native Workspace CLI profile")
-        if file.get("download_blocker") == "cloud_input_size_limit":
-            raise ValueError("Recording exceeds the configured Cloud Run input size limit")
+        file = await asyncio.to_thread(check_file, credential, file_id)
         if not file["can_download"]:
             raise PermissionError("The connected account must be able to read the audio")
         if os.path.splitext(file["name"])[1].lower() not in SUPPORTED_AUDIO_SUFFIXES:

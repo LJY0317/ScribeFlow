@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .drive_mcp import DriveApprovalRequired, DriveMCPError, quote_query
@@ -14,6 +15,7 @@ from .provenance import can_upgrade_transcript, source_fingerprint, transcript_d
 TEXT_QUERY = "trashed = false and (mimeType = 'text/plain' or mimeType = 'text/markdown')"
 _SHA = re.compile(r"[0-9a-f]{64}")
 _ID = re.compile(r"[A-Za-z0-9_-]{10,}")
+_READERS = 5
 
 
 def read_candidate(drive, record: dict) -> tuple[bytes, str | None] | None:
@@ -73,13 +75,16 @@ def list_transcriptions(drive, *, page_token: str = "", scope: str = "accessible
     default_model = configured_model()
     unreadable = 0
     failures = Counter()
-    for record in page.get("files", []):
+    records = list({record["id"]: record for record in page.get("files", [])}.values())
+    # Each read starts one short CLI process; a bounded pool keeps an interactive
+    # history page within the host's request timeout.
+    with ThreadPoolExecutor(max_workers=_READERS) as pool:
+        reads = [(record, pool.submit(read_candidate, drive, record)) for record in records]
+    for record, read in reads:
         file_id = record["id"]
-        if file_id in seen:
-            continue
         seen.add(file_id)
         try:
-            candidate = read_candidate(drive, record)
+            candidate = read.result()
         except DriveApprovalRequired:
             raise
         except DriveMCPError as exc:
@@ -88,6 +93,7 @@ def list_transcriptions(drive, *, page_token: str = "", scope: str = "accessible
             # provider's error body, file content or credential information.
             reason = exc.reason
             if reason not in {"provider_tool_error", "provider_internal_error", "invalid_response", "sdk_or_transport_error",
+                              "workspace_cli_unavailable", "workspace_cli_transfer_error",
                               "invalid_metadata", "download_size_limit", "download_integrity_error"}:
                 reason = "drive_error"
             failures[reason] += 1

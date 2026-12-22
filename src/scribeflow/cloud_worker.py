@@ -11,10 +11,10 @@ from pathlib import Path
 
 from .cloud_run import normalize_language, normalize_output_format, normalize_transcription_context, normalize_transcription_model, normalize_transcription_detail
 from .cloud_publication import PENDING_RESULTS, CloudPublicationStore, publish_with_checkpoint
-from .cloud_storage import job_workspace
-from .cloud_transfer import CloudWorkspaceTransfer, configured_native_profiles
-from .drive_mcp import DriveApprovalRequired, DriveDownloadTooLarge, DriveMCPError, DriveMCP
+from .cloud_storage import check_source_capacity, job_workspace
+from .drive_mcp import DriveApprovalRequired, DriveMCPError, DriveMCP
 from .drive_transcription import DriveTranscriptionError, transcribe_drive
+from .drive_transfer import WorkspaceTransfer
 from .linked_drive import DriveCredential
 from .pipeline import NoSpeechDetectedError
 from .models import configured_model, model_spec
@@ -62,7 +62,6 @@ def run_job() -> dict:
     if not envelope or not os.environ.get("SCRIBEFLOW_REQUEST_OWNER"):
         raise ValueError("A connected Google account is required for a transcription job")
 
-    profile = configured_native_profiles().get(os.environ["SCRIBEFLOW_REQUEST_OWNER"])
     credential = DriveCredential.open(envelope, file_id)
     with _job_authorization(credential, os.environ["SCRIBEFLOW_REQUEST_OWNER"]) as authorization_check, job_workspace() as private:
         previous_cache = os.environ.get("SCRIBEFLOW_CACHE_DIR")
@@ -80,8 +79,8 @@ def run_job() -> dict:
                 publication = {"publish_callback": lambda drive, draft: publish_with_checkpoint(store, execution, owner, drive, draft),
                                "before_inference": lambda output_format: store.begin(execution, owner, output_format)}
             publication["authorization_check"] = authorization_check
-            if profile is not None:
-                publication["binary_transfer"] = CloudWorkspaceTransfer(credential, file_id, private, profile)
+            publication["binary_transfer"] = WorkspaceTransfer(
+                capacity_check=lambda size: check_source_capacity(private, size))
             return transcribe_drive(
                 credential, file_id, private,
                 keywords=keywords, prompt=prompt, language=language,
@@ -152,10 +151,12 @@ def main() -> int:
             code = "permission_denied"
         elif isinstance(exc, DriveApprovalRequired):
             code = "google_approval_required"
-        elif isinstance(exc, DriveDownloadTooLarge):
-            code = "google_mcp_size_limit"
         elif isinstance(exc, DriveMCPError):
-            code = "google_mcp_error"
+            # Separate a broken CLI release, a failed file transfer and an MCP failure.
+            code = {"workspace_cli_unavailable": "google_workspace_cli_unavailable",
+                    "workspace_cli_transfer_error": "google_workspace_cli_error",
+                    "download_integrity_error": "google_workspace_cli_error",
+                    "scratch_capacity": "cloud_scratch_capacity"}.get(exc.reason, "google_mcp_error")
         else:
             code = type(exc).__name__
         result = {"ok": False, "status": "failed", "error_code": code}

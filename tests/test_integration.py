@@ -4,7 +4,6 @@ No real OpenAI API, Google Cloud resources, credentials or user files are used.
 """
 
 import hashlib
-import base64
 import io
 import os
 import shutil
@@ -184,6 +183,11 @@ class SyntheticDrive:
         shutil.copyfile(self.source, destination)
         return hash_file(destination)
 
+    def read_blob(self, drive, record):
+        if record["id"] != self.text_id:
+            raise AssertionError("Unexpected synthetic transcript")
+        return self.text
+
     def call(self, drive, tool, args, **kwargs):
         if tool == "get_file_metadata":
             return dict(self.records[args["fileId"]])
@@ -200,8 +204,6 @@ class SyntheticDrive:
                       "etag": "text-v1", "capabilities": {"canEdit": True}}
             self.records[self.text_id] = record
             return dict(record)
-        if tool == "download_file_content" and args["fileId"] == self.text_id:
-            return {"id": self.text_id, "content": base64.b64encode(self.text).decode("ascii")}
         raise AssertionError("Unexpected synthetic Drive tool: " + tool)
 
 
@@ -278,13 +280,12 @@ class DriveByteLimitContractTests(unittest.TestCase):
                 env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(Path.home()),
                        "SCRIBEFLOW_SOURCE_FILE_ID": drive.source_id, "SCRIBEFLOW_LINKED_DRIVE_ENVELOPE": "synthetic",
                        "SCRIBEFLOW_REQUEST_OWNER": "synthetic-owner", "OPENAI_API_KEY": "synthetic",
-                        "SCRIBEFLOW_REMOTE_TRANSFER": "official-cli",
-                       "SCRIBEFLOW_GWSCLI_PROFILES": '{"synthetic-owner":"native-profile"}'}
+                       }
                 credential = DriveCredential("synthetic", 0)
                 with patch.dict(os.environ, env, clear=True), \
                      patch("scribeflow.cloud_worker._job_authorization", return_value=nullcontext(Mock())), \
                      patch("scribeflow.cloud_worker.DriveCredential.open", return_value=credential), \
-                     patch("scribeflow.cloud_worker.CloudWorkspaceTransfer", return_value=drive), \
+                     patch("scribeflow.cloud_worker.WorkspaceTransfer", return_value=drive), \
                      patch.object(DriveMCP, "call", autospec=True, side_effect=drive.call), \
                      patch("openai.OpenAI", return_value=self.capture_client(uploads)):
                     result = run_job()

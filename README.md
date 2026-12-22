@@ -50,11 +50,11 @@ scribeflow transcribe '/path/to/한국어녹음.m4a' --format md
 
 ### Google Drive
 
-로컬 CLI와 원격 Worker는 공통 Drive 전사 코드를 사용합니다. 검색·파일 정보·전사문 저장은 Google 공식 MCP, 음성 다운로드는 공식 Workspace CLI(gwscli)를 이용합니다. 직접 Drive REST 요청 및 rclone 연결은 사용하지 않습니다.
+로컬 CLI와 원격 서버는 공통 Drive 코드를 사용합니다. 검색·파일 정보·전사문 저장은 Google 공식 MCP를 사용하고, 녹음과 기존 TXT/Markdown의 내용은 공식 Workspace CLI(gwscli)로 읽습니다. CLI에는 연결된 계정의 권한만 전달하며 별도 로그인이 필요 없습니다.
 
 1. Google Cloud 프로젝트에서 Drive MCP 서비스를 활성화하고 [Google의 MCP 인증 안내](https://developers.google.com/workspace/drive/api/guides/configure-mcp-server)에 따라 AI 에이전트용 데스크톱 OAuth 클라이언트를 준비합니다.
 2. 내려받은 OAuth 클라이언트 JSON은 저장소 외부의 비공개 위치에 보관합니다. 공식 Google OAuth 라이브러리로 데스크톱 브라우저에서 Drive 권한만 승인합니다. 공용 gcloud ADC 및 Cloud 관리 권한은 사용하지 않습니다.
-3. [공식 Google Workspace CLI](https://developers.google.com/workspace/guides/workspace-cli)를 설치한 뒤, 아래 전용 프로필에서 같은 Google 계정으로 읽기 권한을 승인합니다. CLI는 음성 다운로드에만 쓰고 전사문 저장은 MCP에서 처리합니다.
+3. [공식 Google Workspace CLI](https://developers.google.com/workspace/guides/workspace-cli) **1.0.24 이상**을 설치합니다. 위에서 승인한 인증을 그대로 사용하므로 CLI에서 따로 로그인하지 않습니다.
 4. Google이 표시하는 추가 파일별 승인은 직접 확인하고 선택합니다. 비대화형 실행에서는 자동 승인하지 않습니다.
 
 ```bash
@@ -72,20 +72,12 @@ uv run --no-project --with google-auth-oauthlib python scripts/authorize-local-d
 
 # 공식 사이트에서 받은 gwscli 실행 파일을 기본 경로에 배치.
 base="$HOME/.config/scribeflow"
-mkdir -p "$base/tools" "$base/gwscli-home"
-chmod 700 "$base" "$base/gwscli-home"
+mkdir -p "$base/tools"
+chmod 700 "$base"
 # 기본 실행 파일: $base/tools/gwscli
 # 다른 경로라면 SCRIBEFLOW_GWSCLI_PATH를 지정.
-(
-  export HOME="$base/gwscli-home"
-  export XDG_CONFIG_HOME="$HOME/.config"
-  "$base/tools/gwscli" logging off
-  "$base/tools/gwscli" auth setup --oauth_client_file="$base/oauth/local.json"
-  "$base/tools/gwscli" auth login "drive get_file_metadata" "drive download_file_content"
-)
 # 동일한 전용 인증을 재사용하므로 다음 실행 때 재로그인할 필요 없음.
 # 기본 인증 파일: ~/.config/scribeflow/oauth/authorized-user.json
-# 전용 CLI 프로필 변경: SCRIBEFLOW_GWSCLI_HOME
 
 scribeflow scan root --recursive --json
 scribeflow scan '폴더_ID' --models --limit 50 --json
@@ -97,7 +89,7 @@ scribeflow transcribe '파일_ID' --format md --output '전사문.md'
 
 파일은 Drive URL 또는 ID, 폴더는 URL·ID 또는 root로 지정합니다. 결과에는 실제 Drive 파일 ID·URL이 포함되며, paths는 예상 출력 파일명을 표시합니다.
 
-**원격 전송 검증:** 공식 Workspace CLI로 대용량 음성 다운로드, GPT 전사 및 TXT 저장을 실환경에서 검증했습니다. 최신 연결별 Worker에서 241,876,404바이트 녹음의 기존 전사문 재사용을 확인했습니다. 현재 운영 구조는 계정별 네이티브 CLI 프로필, Firestore 예약, Cloud Run 임시 디스크를 사용합니다. 연결된 Google 계정과 프로필이 일치하는 경우에만 다운로드하고, 원본 용량은 디스크 여유 공간에 따라 판단합니다. 미등록 계정의 10 MB 초과 다운로드는 프로필을 등록하기 전까지 거부합니다. 검증된 현재 Gateway·Worker 설정을 실제 재적용한 뒤 인증과 전사 이력 및 작업 영수증의 유지를 확인했습니다. 실제 승인 복구, 연결 해제와 삭제된 인프라 전체의 재해 복구는 별도 확인이 필요합니다. [원격 대용량 전송 구성](docs/cloud-run.md#원격-대용량-전송)
+**원격 전송:** 연결한 모든 Google 계정이 같은 방식으로 파일을 읽으며, 원본 용량은 Cloud Run 임시 디스크의 여유 공간에 따라 판단합니다. 검토한 CLI 사본을 비공개로 고정하므로 Google이 새 버전을 배포해도 운영이 멈추지 않습니다. 실제 승인 복구, 연결 해제와 삭제된 인프라 전체의 재해 복구는 별도 확인이 필요합니다. [원격 대용량 전송 구성](docs/cloud-run.md#원격-대용량-전송)
 
 ### 기존 전사문과 모델 갱신 정책 (CLI·MCP 공통)
 
@@ -112,7 +104,7 @@ scan은 파일 목록과 같은 폴더의 동명 TXT·MD를 비교합니다. 공
 
 ### ChatGPT 원격 MCP 사용
 
-[Cloud Run 배포 안내](docs/cloud-run.md)를 완료하면 ChatGPT에서 `ScribeFlow` MCP를 선택하고 Drive **파일 링크 또는 파일 ID**를 전달합니다. 원격 MCP는 연결된 Google 계정의 OAuth 권한으로 공식 Drive MCP를 호출합니다. 서버 측 rclone 설치는 필요 없습니다. 원격 대용량 전송에는 동일 계정으로 직접 승인한 전용 Workspace CLI 프로필이 필요합니다. 기존 원격 설치를 업데이트할 때는 [이미지 갱신 절차](docs/cloud-run.md#6-사용--시험--운영)를 사용하면 기존 Google Cloud 설정이 유지됩니다.
+[Cloud Run 배포 안내](docs/cloud-run.md)를 완료하면 ChatGPT에서 `ScribeFlow` MCP를 선택하고 Drive **파일 링크 또는 파일 ID**를 전달합니다. 원격 MCP는 연결된 Google 계정의 OAuth 권한으로 공식 Drive MCP를 호출합니다. 서버 측 rclone 설치는 필요 없습니다. 기존 원격 설치를 업데이트할 때는 [이미지 갱신 절차](docs/cloud-run.md#6-사용--시험--운영)를 사용하면 기존 Google Cloud 설정이 유지됩니다.
 
 - **모델과 기능 조회:** `get_transcription_capabilities()`는 현재 등록된 모델, 기본 모델, 지원 언어 힌트·키워드·맥락·세부 옵션, 요청 크기와 시간 상한, 알려진 모델 갱신 관계를 반환합니다. 등록 정보이며 공급자 API의 실시간 사용 가능 여부를 확인하는 요청은 아닙니다. 모델 ID와 기능은 `models.py`에서 관리하고 공급자별 호출을 공통 엔진과 분리합니다. 에이전트는 사용 목적에 적합한 지원 기능을 선택하되 명시적 사용자 선택을 우선하고 공급자 변경을 알립니다. 실패 시 다른 공급자로 임의 재시도하거나 추가 유료 비교를 실행하지 않습니다.
 - **모델 선택:** `transcribe_audio(file_id="...", model="gemini-3.5-transcribe")`는 Google의 전사 전용 모델을 선택하고, `녹음 (gemini-3.5-transcribe).txt`처럼 원래 전사문과 별도 파일을 만듭니다. 같은 모델의 원본 해시가 일치하는 TXT·MD는 재사용합니다. 기본 OpenAI 동작은 유지합니다. Gemini는 원문 중심 VERBATIM, 언어 힌트·키워드를 지원하며 자유 형식 `prompt`는 지원하지 않습니다. 일반 Gemini 전사는 실제 26분·38MB 단일 요청 성공을 근거로 최대 25분·38MB부터 시작합니다. 화자·단어 시간 정보는 최대 125초·25MB를 유지합니다. 이는 ScribeFlow의 상한이며 공급자의 보장 한도가 아닙니다. [Google API 권한 설정](docs/cloud-run.md#gemini-전사-모델-선택)이 필요합니다.

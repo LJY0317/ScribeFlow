@@ -50,7 +50,8 @@ def check_source_capacity(private: Path, size: int) -> None:
     except OSError:
         raise DriveTransferError("Cannot measure Cloud Run scratch disk capacity") from None
     if 2 * size + WORKSPACE_RESERVE_BYTES > free:
-        raise DriveTransferError("Recording exceeds available Cloud Run scratch space; increase the disk allocation")
+        raise DriveTransferError("Recording exceeds available Cloud Run scratch space; increase the disk allocation",
+                                 reason="scratch_capacity")
 
 
 @contextmanager

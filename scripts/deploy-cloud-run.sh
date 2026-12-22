@@ -52,25 +52,11 @@ done
 WORKER_SA="scribeflow-worker@${GCP_PROJECT}.iam.gserviceaccount.com"
 GATEWAY_SA="scribeflow-gateway@${GCP_PROJECT}.iam.gserviceaccount.com"
 
-native_env=""
-native_volumes=()
-if [[ -n "${SCRIBEFLOW_PROFILE_BUCKET:-}${SCRIBEFLOW_GWSCLI_PROFILES:-}${SCRIBEFLOW_REMOTE_TRANSFER:-}" ]]; then
-  python3 "$(dirname "$0")/cloud-run-resources.py" native-profile-config
-  # Alternate delimiter: the profile mapping itself contains JSON commas.
-  native_env="|SCRIBEFLOW_REMOTE_TRANSFER=official-cli|SCRIBEFLOW_GWSCLI_PROFILES=${SCRIBEFLOW_GWSCLI_PROFILES}"
-  native_volumes=(
-    "--add-volume=name=profile,type=cloud-storage,bucket=${SCRIBEFLOW_PROFILE_BUCKET},mount-options=uid=999;gid=999;file-mode=600;dir-mode=700;metadata-cache-ttl-secs=0"
-    "--add-volume-mount=volume=profile,mount-path=/profile"
-    "--add-volume=name=scratch,type=ephemeral-disk,size=10Gi"
-    "--add-volume-mount=volume=scratch,mount-path=/scratch"
-  )
-fi
-
 # Cloud Run deterministic service URL is available before initial deployment.
 PROJECT_NUMBER="$(gcloud projects describe "$GCP_PROJECT" --format='value(projectNumber)')"
 URL="https://${SERVICE}-${PROJECT_NUMBER}.${REGION}.run.app"
 
-gcloud services enable secretmanager.googleapis.com \
+gcloud services enable secretmanager.googleapis.com storage.googleapis.com \
   firestore.googleapis.com drive.googleapis.com drivemcp.googleapis.com --project "$GCP_PROJECT"
 
 for name in "$OPENAI_SECRET" "$GOOGLE_SECRET"; do
@@ -95,10 +81,9 @@ for name in scribeflow-worker scribeflow-gateway; do
     gcloud iam service-accounts create "$name" --project "$GCP_PROJECT"
 done
 
-if [[ -n "$native_env" ]]; then
-  gcloud storage buckets add-iam-policy-binding "gs://${SCRIBEFLOW_PROFILE_BUCKET}" \
-    --member="serviceAccount:$WORKER_SA" --role=roles/storage.objectUser --project="$GCP_PROJECT" >/dev/null
-fi
+# Runtime reads only this reviewed private copy, never Google's mutable download URL.
+python3 "$(dirname "$0")/cloud-run-resources.py" pin-gwscli "$REGION"
+GWSCLI_SHA256="$(python3 "$(dirname "$0")/cloud-run-resources.py" gwscli-sha256)"
 
 gcloud secrets add-iam-policy-binding "$OPENAI_SECRET" --project "$GCP_PROJECT" \
   --member="serviceAccount:$WORKER_SA" --role=roles/secretmanager.secretAccessor >/dev/null
@@ -128,12 +113,9 @@ done
 worker_secrets="OPENAI_API_KEY=${OPENAI_SECRET}:latest,SCRIBEFLOW_DRIVE_JOB_KEY=${DRIVE_JOB_SECRET}:latest"
 gateway_secrets="SCRIBEFLOW_GOOGLE_CLIENT_SECRET=${GOOGLE_SECRET}:latest,SCRIBEFLOW_OAUTH_SEED=${SEED_SECRET}:latest,SCRIBEFLOW_DRIVE_JOB_KEY=${DRIVE_JOB_SECRET}:latest"
 
-worker_env="^|^SCRIBEFLOW_CLOUD_MODE=worker|GOOGLE_CLOUD_PROJECT=${GCP_PROJECT}|SCRIBEFLOW_REGION=${WORKER_REGION}|SCRIBEFLOW_TRANSCRIPTION_MODEL=${SCRIBEFLOW_TRANSCRIPTION_MODEL:-gpt-transcribe}"
+worker_env="^|^SCRIBEFLOW_CLOUD_MODE=worker|GOOGLE_CLOUD_PROJECT=${GCP_PROJECT}|SCRIBEFLOW_REGION=${WORKER_REGION}|SCRIBEFLOW_TRANSCRIPTION_MODEL=${SCRIBEFLOW_TRANSCRIPTION_MODEL:-gpt-transcribe}|SCRIBEFLOW_GWSCLI_SHA256=${GWSCLI_SHA256}|SCRIBEFLOW_SCRATCH_DIR=/scratch"
 if [[ -n "${OPENAI_BASE_URL:-}" ]]; then
   worker_env+="|OPENAI_BASE_URL=${OPENAI_BASE_URL}"
-fi
-if [[ -n "$native_env" ]]; then
-  worker_env+="${native_env}|SCRIBEFLOW_SCRATCH_DIR=/scratch"
 fi
 gcloud run jobs deploy "$JOB" --image "$IMAGE" --project "$GCP_PROJECT" \
   --region "$WORKER_REGION" --service-account "$WORKER_SA" \
@@ -141,12 +123,8 @@ gcloud run jobs deploy "$JOB" --image "$IMAGE" --project "$GCP_PROJECT" \
   --cpu 1 --memory 2Gi \
   --set-env-vars="$worker_env" \
   --set-secrets="$worker_secrets" \
-  ${native_volumes[@]+"${native_volumes[@]}"}
-if [[ -n "$native_env" ]]; then
-  gcloud run jobs add-iam-policy-binding "$JOB" --project "$GCP_PROJECT" \
-    --region "$WORKER_REGION" --member="serviceAccount:$WORKER_SA" \
-    --role=roles/run.viewer >/dev/null
-fi
+  --add-volume=name=scratch,type=ephemeral-disk,size=10Gi \
+  --add-volume-mount=volume=scratch,mount-path=/scratch
 
 gcloud run jobs add-iam-policy-binding "$JOB" --project "$GCP_PROJECT" \
   --region "$WORKER_REGION" --member="serviceAccount:$GATEWAY_SA" \
@@ -162,7 +140,7 @@ gcloud run deploy "$SERVICE" --image "$IMAGE" --project "$GCP_PROJECT" \
   --region "$REGION" --service-account "$GATEWAY_SA" \
   --cpu 1 --memory 512Mi --min-instances 0 --max-instances 1 \
   --no-allow-unauthenticated \
-  --set-env-vars="^|^SCRIBEFLOW_CLOUD_MODE=gateway|GOOGLE_CLOUD_PROJECT=${GCP_PROJECT}|SCRIBEFLOW_REGION=${WORKER_REGION}|SCRIBEFLOW_JOB=${JOB}|SCRIBEFLOW_MCP_URL=${URL}|SCRIBEFLOW_GOOGLE_CLIENT_ID=${SCRIBEFLOW_GOOGLE_CLIENT_ID}|SCRIBEFLOW_GOOGLE_EMAIL=${SCRIBEFLOW_GOOGLE_EMAIL}|SCRIBEFLOW_GOOGLE_ADDITIONAL_EMAILS=${ADDITIONAL_EMAILS}|SCRIBEFLOW_TRANSCRIPTION_MODEL=${SCRIBEFLOW_TRANSCRIPTION_MODEL:-gpt-transcribe}${native_env}" \
+  --set-env-vars="^|^SCRIBEFLOW_CLOUD_MODE=gateway|GOOGLE_CLOUD_PROJECT=${GCP_PROJECT}|SCRIBEFLOW_REGION=${WORKER_REGION}|SCRIBEFLOW_JOB=${JOB}|SCRIBEFLOW_MCP_URL=${URL}|SCRIBEFLOW_GOOGLE_CLIENT_ID=${SCRIBEFLOW_GOOGLE_CLIENT_ID}|SCRIBEFLOW_GOOGLE_EMAIL=${SCRIBEFLOW_GOOGLE_EMAIL}|SCRIBEFLOW_GOOGLE_ADDITIONAL_EMAILS=${ADDITIONAL_EMAILS}|SCRIBEFLOW_TRANSCRIPTION_MODEL=${SCRIBEFLOW_TRANSCRIPTION_MODEL:-gpt-transcribe}|SCRIBEFLOW_GWSCLI_SHA256=${GWSCLI_SHA256}" \
   --set-secrets="$gateway_secrets"
 
 # Cloud Run may return its hash-based alias from status.url, even when the

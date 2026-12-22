@@ -1,6 +1,5 @@
 """Google Drive MCP contract tests; no credentials, network or paid model calls."""
 
-import base64
 import hashlib
 import json
 import tempfile
@@ -9,8 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from scribeflow.drive_mcp import (DriveMCP, DriveMCPError, DriveDownloadTooLarge,
-                                 MAX_DIRECT_MCP_BYTES, PROTOCOL_VERSION, quote_query)
+from scribeflow.drive_mcp import (DriveMCP, DriveMCPError,
+                                 PROTOCOL_VERSION, quote_query)
 
 
 class DriveMCPTests(unittest.TestCase):
@@ -200,54 +199,27 @@ class DriveMCPTests(unittest.TestCase):
             with self.assertRaisesRegex(DriveMCPError, "incomplete"):
                 self.drive.search("title = 'recording.txt'")
 
-    def test_download_decodes_exact_bytes_and_hash_without_second_full_buffer(self):
-        audio = bytes(range(256)) * 5000
-        record = {"id": "audio", "fileSize": str(len(audio))}
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            self.drive, "call", return_value={"id": "audio", "content": base64.b64encode(audio).decode()},
-        ) as call:
-            output = Path(directory) / "audio.m4a"
-            self.assertEqual(self.drive.download_to(record, output), hashlib.sha256(audio).hexdigest())
-            self.assertEqual(output.read_bytes(), audio)
-            self.assertGreater(call.call_args.kwargs["response_limit"], len(audio))
-            self.assertEqual(call.call_args.args, ("download_file_content", {"fileId": "audio"}))
-
     def test_internal_rpc_error_is_classified_without_private_details(self):
         from mcp.shared.exceptions import MCPError
         with patch("fastmcp.Client") as client, patch("fastmcp.client.transports.StreamableHttpTransport"):
             connected = client.return_value.__aenter__.return_value
             connected.call_tool = AsyncMock(side_effect=MCPError(-32603, "private provider message", {"private": "body"}))
             with self.assertRaises(DriveMCPError) as caught:
-                self.drive.read_blob({"id": "text", "fileSize": "1"})
+                self.drive.metadata("text")
             self.assertEqual(caught.exception.reason, "provider_internal_error")
             self.assertIn("-32603", str(caught.exception))
             self.assertNotIn("private", str(caught.exception))
             connected.call_tool.assert_awaited_once()
 
-    def test_invalid_base64_is_classified_without_payload(self):
-        with patch.object(self.drive, "call", return_value={"id": "text", "content": "?xx?"}) as call:
-            with self.assertRaises(DriveMCPError) as caught:
-                self.drive.read_blob({"id": "text", "fileSize": "1"})
-            self.assertEqual(caught.exception.reason, "download_integrity_error")
-            self.assertNotIn("?xx?", str(caught.exception))
-            call.assert_called_once()
-
-    def test_incomplete_or_wrong_download_is_not_accepted(self):
-        with patch.object(self.drive, "call", return_value={"id": "other", "content": "YQ=="}):
-            with self.assertRaises(DriveMCPError):
-                self.drive.read_blob({"id": "audio", "fileSize": "1"})
-        with patch.object(self.drive, "call", return_value={"id": "audio", "content": "YQ=="}):
-            with self.assertRaises(DriveMCPError):
-                self.drive.read_blob({"id": "audio", "fileSize": "2"})
-
-    def test_oversize_blob_is_rejected_without_network_or_file_creation(self):
-        record = {"id": "audio", "fileSize": str(MAX_DIRECT_MCP_BYTES + 1)}
-        with tempfile.TemporaryDirectory() as directory, patch.object(self.drive, "call") as call:
-            output = Path(directory) / "audio.m4a"
-            with self.assertRaises(DriveDownloadTooLarge):
-                self.drive.download_to(record, output)
-            self.assertFalse(output.exists())
-            call.assert_not_called()
+    def test_transfer_failure_keeps_its_stage_reason(self):
+        from unittest.mock import Mock
+        from scribeflow.drive_transfer import DriveTransferError
+        native = Mock()
+        native.read_blob.side_effect = DriveTransferError("safe", reason="workspace_cli_unavailable")
+        drive = DriveMCP(SimpleNamespace(access_token="test-token"), binary_transfer=native)
+        with self.assertRaises(DriveMCPError) as caught:
+            drive.read_blob({"id": "text", "fileSize": "1"})
+        self.assertEqual(caught.exception.reason, "workspace_cli_unavailable")
 
     def test_create_plain_markdown_without_conversion(self):
         record = {"id": "text", "title": "sample.md", "parentId": "folder", "mimeType": "text/markdown"}

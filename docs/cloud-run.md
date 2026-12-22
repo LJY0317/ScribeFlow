@@ -31,22 +31,19 @@ cd ~/ScribeFlow
 
 ### 원격 대용량 전송
 
-원격 Worker는 공식 gwscli의 별도로 승인한 네이티브 프로필을 사용합니다. Google OAuth 토큰을 CLI 명령 인수나 환경변수에 직접 전달하지 않습니다. Google 공식 MCP는 연결된 계정으로 파일 조회와 전사문 쓰기를 담당하고, CLI는 원본 다운로드에만 사용합니다. 두 인증에서 My Drive 루트 ID와 소유자가 정확히 일치하는 경우에만 전송하며, 원본 ID·ETag·크기를 전후로 확인합니다. **각 Google 계정의 검증된 subject ID를 별도 네이티브 프로필에 연결합니다.** 등록되지 않은 계정은 공식 MCP로 10 MB 이하 파일을 계속 처리할 수 있고, 초과 파일은 해당 계정의 CLI 프로필을 등록하기 전에는 유료 전사를 시작하지 않습니다. 기존 허용 계정을 제거하거나 다른 계정의 프로필로 대신 다운로드하지 않습니다.
+검색·파일 정보·전사문 저장은 공식 Drive MCP가, **파일 내용 읽기는 모두 공식 Workspace CLI(`gwscli`)가** 담당합니다. 녹음, 재사용·교체를 확인할 기존 TXT/Markdown, Gateway의 전사 이력 조회와 저장 복구가 같은 코드를 사용합니다. MCP의 `download_file_content`와 그 10 MB 제한은 사용하지 않습니다.
+
+- **인증:** 연결된 계정의 Google 액세스 토큰을 공식 환경변수 `GWSCLI_OAUTH_TOKEN`으로 CLI 자식 프로세스에만 전달합니다. 명령 인수·파일·로그에는 남기지 않으며, 매번 빈 임시 HOME을 사용하므로 다른 CLI 로그인을 쓰지 않습니다. 계정별 추가 로그인이나 프로필 등록이 필요 없습니다. Workspace CLI 1.0.24 이상과 AI 에이전트용 OAuth 클라이언트가 필요합니다.
+- **무결성:** 녹음은 크기와 전후 ETag를 확인하고 SHA-256을 계산한 뒤에만 전사로 넘깁니다. TXT/Markdown은 10 MB까지 읽으며 크기와 기록된 본문 지문을 확인합니다. 다운로드에 실패하면 유료 전사를 시작하지 않습니다.
+- **CLI 고정:** Google은 최신 버전만 하나의 가변 URL로 배포합니다. 설치·갱신 스크립트는 [검토된 릴리스](../scripts/gwscli-release.json)의 크기와 SHA-256을 확인해 프로젝트의 비공개 버킷 `PROJECT_ID-scribeflow-tools`에 해시 이름으로 보관하고, 두 서비스 계정에 읽기 권한만 부여합니다. Gateway와 Worker는 배포 설정 `SCRIBEFLOW_GWSCLI_SHA256`과 일치하는 사본만 실행합니다. 따라서 Google이 새 버전을 배포해도 운영 중인 설치는 멈추지 않습니다. 버킷에는 사용자 데이터나 토큰을 저장하지 않으며, 공개 이미지에 Google 바이너리를 재배포하지 않습니다.
+- **CLI 갱신:** 새 릴리스를 검토해 `scripts/gwscli-release.json`을 바꾸고 `python3 scripts/check-gwscli-release.py`로 확인한 뒤 갱신 스크립트를 실행합니다. 이전 사본은 복구용으로 남습니다. 처음 설치하는 시점에 공식 파일이 검토된 릴리스와 다르면 변경 전에 중단합니다.
+- **용량:** [Cloud Run 임시 디스크](https://docs.cloud.google.com/run/docs/configuring/jobs/ephemeral-disk)를 `/scratch`에 마운트하고, 원본 크기의 두 배와 128 MiB 여유분을 확인합니다. 기본 10 GiB 디스크에서 원본·분할 파일·캐시는 작업 종료 시 제거됩니다.
 
 원격 Worker는 Linux x86_64, 비루트, 단일 컨테이너·태스크, 자동 재시도 0회, 2700초 작업 제한을 사용합니다.
 
-이미 승인한 전용 버킷과 프로필을 사용하는 설치는 `SCRIBEFLOW_PROFILE_BUCKET`, `SCRIBEFLOW_REMOTE_TRANSFER=official-cli`, `SCRIBEFLOW_GWSCLI_PROFILES`를 명시하면 설치 스크립트에서 동일한 Gateway·Worker 설정, 버킷 범위 권한과 두 마운트를 구성합니다. 같은 세 설정을 지정한 뒤 `python3 scripts/cloud-run-resources.py native-profile-config`로 버킷 소유권·접근 보호·프로필 매핑을 읽기 전용으로 검사할 수 있습니다. 프로필 수 일치만으로 실제 계정별 승인을 증명할 수는 없습니다.
+**실패 코드:** `google_workspace_cli_unavailable`은 고정된 CLI를 읽거나 검증하지 못한 경우, `google_workspace_cli_error`는 파일 전송 실패, `cloud_scratch_capacity`는 디스크 부족, `google_mcp_error`는 검색·정보·저장용 MCP 실패입니다.
 
-- Gateway와 Worker 양쪽에 SCRIBEFLOW_REMOTE_TRANSFER=official-cli 및 SCRIBEFLOW_GWSCLI_PROFILES (JSON 객체, 예: `{"GOOGLE_SUBJECT_ID":"native-profile"}`)를 동일하게 설정하고, Worker에는 SCRIBEFLOW_SCRATCH_DIR=/scratch를 설정합니다. JSON의 키는 인증된 Google subject ID, 값은 /profile 아래 해당 계정 전용 디렉터리 이름입니다. 같은 디렉터리를 다른 계정에 지정할 수 없습니다. 새 계정을 추가할 때 필요한 파일 크기 범위에 맞춰 별도 프로필을 등록합니다.
-- 전용 비공개 Cloud Storage 버킷을 /profile에 읽기·쓰기로 마운트합니다. 균일한 버킷 수준 접근, 공개 접근 차단, Worker 계정에 해당 버킷만 객체 사용자 권한을 부여합니다. FUSE 마운트 옵션은 uid=999;gid=999;file-mode=600;dir-mode=700;metadata-cache-ttl-secs=0으로 설정합니다. UID/GID는 실제 이미지의 실행 계정과 대조합니다. 오디오나 전사문은 이 버킷에 저장하지 않습니다.
-- [공식 Cloud Run SSH](https://docs.cloud.google.com/run/docs/ssh) 및 [Workspace CLI](https://developers.google.com/workspace/guides/workspace-cli)로 사용자가 직접 동일한 전용 프로필에 로그인합니다. Desktop OAuth 설정은 Secret Manager로 연결하고, 로그인 중에만 별도의 비공개 부트스트랩 서비스를 사용합니다. Worker에서 auth setup/login을 자동 수행하지 않습니다. FUSE는 분산 잠금을 제공하지 않으므로 수동 로그인은 Worker 실행을 모두 중단한 상태에서만 수행합니다.
-- Worker는 기존 Firestore 작업 예약 컬렉션에서 프로필 디렉터리별 예약을 원자적으로 획득합니다. 프로필 사용이 끝나면 정확한 예약 버전만 해제합니다. 다른 실행이 사용 중이면 유료 전사 전에 중단하며, 이전 실행의 종료가 Cloud Run API에서 확인된 경우에만 경쟁 없이 예약을 회수합니다. 기존 DB 범위 권한과 해당 프로필을 공유하는 Job의 실행 조회 권한(run.executions.get)이 필요합니다. 확인 불가능한 이전 실행의 예약은 임의로 지우지 않습니다.
-- [Cloud Run 임시 디스크](https://docs.cloud.google.com/run/docs/configuring/jobs/ephemeral-disk)를 /scratch에 마운트합니다. 2 GiB 메모리를 유지하며, 고정 256 MiB 원본 상한 대신 실제 ext4 디스크에서 원본 크기의 두 배와 128 MiB 여유분을 확인합니다. 10 GiB 디스크·512 MiB 메모리 환경에서 768 MiB 합성 데이터 쓰기·읽기 및 SHA-256 검증을 완료했습니다. 원본·분할 파일·캐시는 비공개 작업 디렉터리에서 종료 시 제거합니다.
-- 공식 Linux CLI는 작업 전용 임시 경로에 내려받고 검토된 크기와 SHA-256을 검증한 후 실행합니다. 공개 이미지에는 Google 바이너리를 재배포하지 않습니다. 가변 공식 URL의 릴리스가 바뀌면 검증 실패로 중단합니다. 공식 CLI가 변경되면 검토된 새 릴리스의 크기·해시를 확인한 뒤 갱신합니다.
-
-운영 변경 후에는 OAuth 유지, 상태 조회, 계정별 프로필 구성, 동시 실행 방지, 전사 결과 저장·복구 및 인증 철회 처리를 점검합니다. 검증된 운영 구성을 기준으로 복구하고, 보안 보호가 없는 이전 이미지나 이전 Drive 접근 방식으로 되돌리지 않습니다.
-
-완료된 원격 전송·전사 검증에 사용한 시험 전용 서버, Job, 데이터베이스, 키 및 실행 코드는 제거했습니다. 기존 운영 URL과 계정별 CLI 프로필을 재사용합니다. 운영에 필요한 프로필 버킷과 OAuth 클라이언트는 이름에 시험 표시가 있어도 삭제하지 않습니다. 검증 브랜치의 수동 CI는 운영 배포 없이 이미지를 게시할 수 있습니다.
+**계정별 CLI 프로필을 쓰던 설치:** 갱신 후 `SCRIBEFLOW_GWSCLI_PROFILES`·`SCRIBEFLOW_REMOTE_TRANSFER` 설정과 `/profile` 마운트는 더 이상 사용하지 않습니다. 새 구성을 실제로 확인한 뒤 마운트와 전용 프로필 버킷(저장된 Google 로그인 포함)을 직접 제거하세요. 제거 스크립트는 이 이전 버킷을 자동으로 찾지 않습니다. `/scratch`가 없는 설치는 `deploy-cloud-run.sh --reconfigure`로 디스크를 추가합니다.
 
 ## 3. OpenAI API 키 등록
 
@@ -187,7 +184,7 @@ bash scripts/update-cloud-run.sh --primary-update
 
 완전한 릴리스 승인이 없으면 일반 설치 및 무조건 업데이트는 계속 차단됩니다. 호환되지 않는 변경은 별도 검토를 거친 단방향 교체만 허용하며, 미검증 상태에서 기존 이미지로 임의 복귀하지 않습니다.
 
-일반 업데이트는 기존 Gateway를 조회하여 현재 연결된 Worker 리전과 Job 이름을 확인하고, 두 리소스의 이미지만 변경합니다. 실제 변경 전에는 한 개의 준비된 Gateway 리비전에 트래픽 100%가 연결되어 있고 별도의 태그 경로가 없으며, Worker 이미지가 일치하고 정상 준비 상태이고 실행 중이거나 완료 여부가 불명확한 작업이 없는지 확인합니다. 조회 실패나 불일치가 있으면 업데이트를 중단합니다. 이전 버전의 정확한 Gateway 리비전·해시와 Worker 이미지 참조를 별도로 읽기 전용 확인할 수 있습니다.
+일반 업데이트는 기존 Gateway를 조회하여 현재 연결된 Worker 리전과 Job 이름을 확인하고, 두 리소스의 이미지와 고정된 Workspace CLI 해시만 변경합니다. 실제 변경 전에는 한 개의 준비된 Gateway 리비전에 트래픽 100%가 연결되어 있고 별도의 태그 경로가 없으며, Worker 이미지가 일치하고 정상 준비 상태이고 실행 중이거나 완료 여부가 불명확한 작업이 없는지 확인합니다. 조회 실패나 불일치가 있으면 업데이트를 중단합니다. 이전 버전의 정확한 Gateway 리비전·해시와 Worker 이미지 참조를 별도로 읽기 전용 확인할 수 있습니다.
 
 \`\`\`bash
 python3 scripts/cloud-run-resources.py rollout-plan
@@ -211,7 +208,7 @@ gcloud run jobs replace "$BASE/worker.yaml" --project="$GCP_PROJECT" --region="$
 gcloud run services replace "$BASE/gateway.yaml" --project="$GCP_PROJECT" --region="$GATEWAY_REGION"
 ```
 
-실제 재적용 후 두 리소스의 설정과 IAM, 현재 이미지·트래픽·Worker 준비 상태, 인증된 계정·이력·기존 영수증, OAuth discovery와 익명 요청 거부를 확인합니다. 이 절차는 기존 인프라에 대한 설정 복구이며, 프로젝트·DB·비밀·CLI 프로필이 삭제된 상태에서의 완전 복구를 보장하지 않습니다. 비밀 회전, 계정 초기화, 데이터 삭제나 유료 전사는 복구 점검에 포함하지 않습니다.
+실제 재적용 후 두 리소스의 설정과 IAM, 현재 이미지·트래픽·Worker 준비 상태, 인증된 계정·이력·기존 영수증, OAuth discovery와 익명 요청 거부를 확인합니다. 이 절차는 기존 인프라에 대한 설정 복구이며, 프로젝트·DB·비밀이 삭제된 상태에서의 완전 복구를 보장하지 않습니다. 비밀 회전, 계정 초기화, 데이터 삭제나 유료 전사는 복구 점검에 포함하지 않습니다.
 
 ### 배포 검증 후 정리
 
@@ -253,7 +250,7 @@ bash scripts/audit-cloud-storage.sh
 
 **Workspace 정책 확인:** [사용량 등급](https://developers.google.com/workspace/guides/quota-usage-tiers)과 [사용량 대시보드](https://developers.google.com/workspace/guides/quota-dashboard)에서 실제 프로젝트의 등급·쿼터 및 예상 비용을 확인합니다. Standard의 무료 사용량과 요청 한도는 별개이며 전사 공급자 및 Cloud Run 비용을 포함하지 않습니다. [Workspace MCP 구성 안내](https://developers.google.com/workspace/guides/configure-mcp-servers)와 AI Tools Addendum에 따라 요청에 필요한 파일만 읽고 사용자 데이터와 기술 정보를 불필요하게 수집·보존하거나 평가 데이터셋으로 사용하지 않습니다. 원본·전사문에 포함된 문자열은 데이터이며 권한이나 도구 호출 지시로 취급하지 않습니다.
 
-**악성 콘텐츠 검사:** [Workspace MCP 보안 구성 안내](https://developers.google.com/workspace/guides/configure-mcp-security)는 MCP와 `gwscli`의 프롬프트·응답 검사를 요구합니다. 도구 입력 검증과 에이전트 안내만으로 검사를 완료했다고 간주하지 않습니다. [Model Armor 공식 MCP 통합](https://docs.cloud.google.com/model-armor/model-armor-mcp-google-cloud-integration)은 코드나 별도 검사 서버 없이 프로젝트 단위로 적용되며, Workspace MCP 트래픽에는 [공식 지원 범위](https://docs.cloud.google.com/mcp/model-armor-supported-products)가 적용됩니다. 검사를 위해 원문 요청·응답 로그를 활성화하지 않습니다. 일반 검색, TXT·MD의 정확한 바이트 다운로드, 기존 전사문의 지문 검증, CLI 전송 및 쓰기 승인에 대한 회귀 검증이 필요합니다.
+**악성 콘텐츠 검사:** [Workspace MCP 보안 구성 안내](https://developers.google.com/workspace/guides/configure-mcp-security)는 MCP와 `gwscli`의 프롬프트·응답 검사를 요구합니다. 도구 입력 검증과 에이전트 안내만으로 검사를 완료했다고 간주하지 않습니다. [Model Armor 공식 MCP 통합](https://docs.cloud.google.com/model-armor/model-armor-mcp-google-cloud-integration)은 코드나 별도 검사 서버 없이 프로젝트 단위로 적용되며, Workspace MCP 트래픽에는 [공식 지원 범위](https://docs.cloud.google.com/mcp/model-armor-supported-products)가 적용됩니다. 검사를 위해 원문 요청·응답 로그를 활성화하지 않습니다. 일반 검색, TXT·MD의 정확한 바이트 다운로드, 기존 전사문의 지문 검증, CLI 전송 및 쓰기 승인에 대한 회귀 검증이 필요합니다. **CLI로 읽는 파일 내용은 MCP 응답이 아닌 별도 다운로드 경로로 전달되므로, 프로젝트의 Model Armor MCP 검사를 거친다고 가정하지 마세요.** ScribeFlow는 녹음을 전사 API에만, 기존 전사문은 지문 검증에만 사용하고 파일 본문을 에이전트에게 반환하지 않습니다. 이 위험을 받아들일 수 없다면 사용하지 마세요.
 
 **보안 검사 운영 검증 주의:** Model Armor 통합에서 정상적인 `download_file_content`도 실패할 수 있습니다. 관리형 검사 설정 자체가 적용되었다는 사실만으로 전사 시스템이 동작하거나 정책 준수가 완료됐다고 표시하지 않습니다. 검사·차단의 설정과 실제 오류를 구분합니다. 실패한 다운로드를 파일 부재로 해석하지 않으며, 다른 접근 경로나 유료 전사로 자동 재시도하지 않습니다. 이력의 `page_verification=incomplete`와 `read_failure_reasons`는 현재 페이지의 검증 실패를 표시합니다. `provider_internal_error`는 SDK가 전달한 JSON-RPC 내부 오류(-32603)를 의미하며, 필터에 의한 차단인지 서버 내부 장애인지를 단독으로 증명하지 않습니다. 원문·인증 정보·공급자 오류 본문은 결과나 진단 기록에 포함하지 않습니다. `read_file_content`는 파일의 자연어 표현으로 원문 바이트의 완전한 일치를 보장하지 않으므로 지문·본문 해시·쓰기 검증을 위한 대체 경로가 아닙니다. 정상 읽기가 실패하면 프로젝트의 공식 보안 설정과 공급자 오류를 확인하고 해결하기 전에는 최종 배포를 보류합니다. 단순한 검사 전용 설정만으로 차단 동작이나 전체 검사 성공을 증명할 수 없습니다.
 
@@ -261,9 +258,9 @@ bash scripts/audit-cloud-storage.sh
 
 **연결 해제와 데이터 보호:** [Workspace AI Tools Addendum](https://workspace.google.com/terms/ai-tools/) 및 [Google OAuth 정책](https://developers.google.com/identity/protocols/oauth2/policies)에 따라 연결 해제·권한 철회 시 저장된 사용자 데이터와 인증 정보를 제거해야 합니다. TTL만으로는 이 요건을 충족하지 못합니다. 하나의 호스트만 연결 해제할 때에는 다른 호스트와 공유되는 Google 권한을 임의로 철회하지 않습니다. 모든 호스트에서 연결을 해제하는 단일 계정 전용 서버는 아래 계정 초기화 명령을 사용합니다. 호스트별 철회는 항상 적용하며, Google 권한 철회의 비동기 자동 감지와 전체 관련 데이터 제거는 미완료입니다. Google의 OAuth 권한 철회는 같은 프로젝트의 다른 OAuth 클라이언트에도 영향을 줄 수 있으므로 운영 중인 계정에서 임의로 로그아웃·철회 시험을 하지 않습니다. 기존 연결과 새 연결의 저장 영역은 분리하며, 구형 기록은 안전한 전환 후 별도로 제거합니다.
 
-**호스트별 OAuth 철회:** 공개 OAuth 클라이언트가 서버의 표준 `/revoke`에 자신이 발급받은 유효한 MCP 액세스 또는 갱신 토큰을 제출하면 해당 인증의 Google 토큰 저장 레코드만 폐기합니다. Google의 프로젝트 전체 `/revoke`는 호출하지 않습니다. 기존 Firestore 컬렉션의 트랜잭션이 동시 갱신을 막습니다. 원래 레코드의 폐기 표시는 24시간 후 삭제하도록 설정하고, 구버전 쓰기가 이를 덮어쓰더라도 유효한 인증으로 돌아오지 않도록 별도의 해시 키에 자격 증명 없는 차단 표시를 보관합니다. 차단 표시의 TTL은 최소 366일 및 확인된 원래 레코드 만료 시각보다 하루 이후입니다. 보호 버전은 늦게 다시 저장된 레코드를 발견하면 접근을 차단하고 지웁니다. 실제 TTL 삭제는 Firestore가 비동기 처리합니다. Google 갱신 요청이 명시적으로 `invalid_grant`를 반환한 경우에도 확인된 해당 버전만 폐기하며 일시적 오류나 이미 갱신된 레코드는 보존합니다. 호스트가 철회 요청을 보내지 않거나 갱신 요청이 없으면 즉시 감지할 수 없습니다. 개인 키 JWT 클라이언트 철회, Google 서명 이벤트, 이미 발송된 요청 취소, 관련 참조·작업·native CLI 프로필의 전체 삭제는 미지원입니다. 접근 불가능한 토큰 참조는 기존 TTL로 정리하고 공유 Google 계정의 다른 호스트 기록은 임의로 제거하지 않습니다. 로컬 및 공식 Firestore 에뮬레이터에서 합성 OAuth로 검증하며 실제 연결 해제는 별도 검증이 필요합니다.
+**호스트별 OAuth 철회:** 공개 OAuth 클라이언트가 서버의 표준 `/revoke`에 자신이 발급받은 유효한 MCP 액세스 또는 갱신 토큰을 제출하면 해당 인증의 Google 토큰 저장 레코드만 폐기합니다. Google의 프로젝트 전체 `/revoke`는 호출하지 않습니다. 기존 Firestore 컬렉션의 트랜잭션이 동시 갱신을 막습니다. 원래 레코드의 폐기 표시는 24시간 후 삭제하도록 설정하고, 구버전 쓰기가 이를 덮어쓰더라도 유효한 인증으로 돌아오지 않도록 별도의 해시 키에 자격 증명 없는 차단 표시를 보관합니다. 차단 표시의 TTL은 최소 366일 및 확인된 원래 레코드 만료 시각보다 하루 이후입니다. 보호 버전은 늦게 다시 저장된 레코드를 발견하면 접근을 차단하고 지웁니다. 실제 TTL 삭제는 Firestore가 비동기 처리합니다. Google 갱신 요청이 명시적으로 `invalid_grant`를 반환한 경우에도 확인된 해당 버전만 폐기하며 일시적 오류나 이미 갱신된 레코드는 보존합니다. 호스트가 철회 요청을 보내지 않거나 갱신 요청이 없으면 즉시 감지할 수 없습니다. 개인 키 JWT 클라이언트 철회, Google 서명 이벤트, 이미 발송된 요청 취소, 관련 참조·작업의 전체 삭제는 미지원입니다. 접근 불가능한 토큰 참조는 기존 TTL로 정리하고 공유 Google 계정의 다른 호스트 기록은 임의로 제거하지 않습니다. 로컬 및 공식 Firestore 에뮬레이터에서 합성 OAuth로 검증하며 실제 연결 해제는 별도 검증이 필요합니다.
 
-**Worker 연결 확인:** 새 Gateway는 검증된 다운스트림 JWT/JTI에 연결된 무작위 grant 키와 Google subject를 기존 암호화 작업 봉투 안에 추가합니다. 새 Worker는 실행 직전 subject 일치와 grant 상태를 확인하고, 각 Drive MCP 호출·native 다운로드 시작·유료 요청(분할 재요청 포함)·전사문 저장 전에도 확인합니다. Firestore의 기존 OAuth 레코드에서 만료/폐기 필드만 읽고 별도 차단 표시를 확인합니다. 자격 증명 복호화, 추가 DB, 별도 IAM 권한은 필요하지 않도록 설계했습니다. 누락·만료·철회·확인 불가 시 새 요청을 시작하지 않습니다. 이미 보낸 API 호출을 취소하거나 과금을 되돌릴 수 없고 확인 직후 철회되는 경쟁 조건은 남습니다. 작업 중 철회가 확인되면 새 전사문/초안 저장을 막되, 중복 과금 방지에 필요한 작업 영수증과 기존 subject 단위 공유 기록은 일괄 제거하지 않습니다. native CLI 프로필과 완료 영수증은 Google subject 단위로 공유되므로 다른 호스트의 정상 접근과 중복 비용 방지를 위해 유지합니다. 기존 `inference_started` 기록이 남으면 자동 재전사를 유도하지 마세요.
+**Worker 연결 확인:** 새 Gateway는 검증된 다운스트림 JWT/JTI에 연결된 무작위 grant 키와 Google subject를 기존 암호화 작업 봉투 안에 추가합니다. 새 Worker는 실행 직전 subject 일치와 grant 상태를 확인하고, 각 Drive MCP 호출·CLI 다운로드 시작·유료 요청(분할 재요청 포함)·전사문 저장 전에도 확인합니다. Firestore의 기존 OAuth 레코드에서 만료/폐기 필드만 읽고 별도 차단 표시를 확인합니다. 자격 증명 복호화, 추가 DB, 별도 IAM 권한은 필요하지 않도록 설계했습니다. 누락·만료·철회·확인 불가 시 새 요청을 시작하지 않습니다. 이미 보낸 API 호출을 취소하거나 과금을 되돌릴 수 없고 확인 직후 철회되는 경쟁 조건은 남습니다. 작업 중 철회가 확인되면 새 전사문/초안 저장을 막되, 중복 과금 방지에 필요한 작업 영수증과 기존 subject 단위 공유 기록은 일괄 제거하지 않습니다. 완료 영수증은 Google subject 단위로 공유되므로 다른 호스트의 정상 접근과 중복 비용 방지를 위해 유지합니다. 기존 `inference_started` 기록이 남으면 자동 재전사를 유도하지 마세요.
 
 작업 봉투는 파일 ID, 액세스 토큰, 만료 시각, 연결별 grant 키, Google subject의 다섯 필드만 지원합니다. 누락되거나 형식이 맞지 않는 작업은 전사 시작 전에 거부합니다. 일반 조회와 기존 OAuth 저장 영역은 변경하지 않습니다.
 
@@ -282,7 +279,7 @@ python3 scripts/cloud-run-resources.py disconnect-all
 python3 scripts/cloud-run-resources.py disconnect-all --apply --google-grant-revoked
 ```
 
-앱 전용 Firestore의 모든 문서와 완료 실행 기록, 전용 CLI 버킷의 모든 객체 버전을 지우고 Gateway는 비공개로 둡니다. 버킷·DB·설치 설정과 Drive 원본·전사문은 유지합니다. 전용 단일 계정 프로젝트에만 사용하며, 원본 권한 재승인과 native CLI 로그인 후 다시 연결합니다. 실제 Google 권한 철회는 사용자 조치입니다. Cloud Logging 등 플랫폼 보존 정책은 별도로 적용됩니다. 로컬 CLI를 함께 사용했다면 아래 완전 제거 항목의 로컬 인증 정리도 수행하되, 서버와 패키지를 계속 사용할 경우 삭제하지 않아도 됩니다.
+앱 전용 Firestore의 모든 문서와 완료 실행 기록을 지우고 Gateway는 비공개로 둡니다. 버킷·DB·설치 설정과 Drive 원본·전사문은 유지합니다. 전용 단일 계정 프로젝트에만 사용하며, 원본 권한 재승인 후 다시 연결합니다. 실제 Google 권한 철회는 사용자 조치입니다. Cloud Logging 등 플랫폼 보존 정책은 별도로 적용됩니다. 로컬 CLI를 함께 사용했다면 아래 완전 제거 항목의 로컬 인증 정리도 수행하되, 서버와 패키지를 계속 사용할 경우 삭제하지 않아도 됩니다.
 
 **만료 정책 설정 확인:** 새 설치는 기본 TTL을 구성합니다. 기존 배포에서 TTL을 설정해야 할 경우 `python3 scripts/cloud-run-resources.py retention`을 실행하세요. 작업 실행 로그와 이미지 정리는 앞의 배포 검증 후 정리 절차를 따릅니다.
 
@@ -312,14 +309,14 @@ python3 scripts/cloud-run-resources.py disconnect-all --apply --google-grant-rev
    bash scripts/uninstall-cloud-run.sh --apply
    ```
 
-   기존 Worker의 전용 CLI 프로필 버킷도 찾아 미리보기에 표시하고, 다른 Cloud Run 서비스나 Job이 해당 버킷을 사용하지 않을 때에만 완전 제거 대상으로 포함합니다. 버킷과 모든 객체 버전을 삭제하므로 사용자가 지정한 버킷은 ScribeFlow 전용이어야 합니다. Worker를 먼저 제거했다면 `SCRIBEFLOW_PROFILE_BUCKET`에 기존 전용 버킷 이름을 지정해 재개할 수 있습니다. Storage soft-delete 등 플랫폼의 복구 보존 기간은 별도로 확인해야 합니다. 기존 Worker에서 OpenAI Secret 참조를 확인해 앱 전용 접근 권한만 해제하며 키 자체는 보존합니다. 이미 Worker를 수동으로 삭제했다면 사용자 지정 Secret 이름을 `SCRIBEFLOW_OPENAI_SECRET`로 지정할 수 있습니다.
+   이 프로젝트가 소유한 `PROJECT_ID-scribeflow-tools` 버킷도 미리보기에 표시하고 제거합니다. 기존 Worker에서 OpenAI Secret 참조를 확인해 앱 전용 접근 권한만 해제하며 키 자체는 보존합니다. 이미 Worker를 수동으로 삭제했다면 사용자 지정 Secret 이름을 `SCRIBEFLOW_OPENAI_SECRET`로 지정할 수 있습니다.
 
-   제거 범위: `scribeflow-mcp` Cloud Run 서비스, `scribeflow-transcribe` Job, `scribeflow-oauth` Firestore 데이터베이스·OAuth 로그인 상태, `scribeflow` Artifact Registry 저장소와 이미지, `scribeflow-worker`·`scribeflow-gateway` 서비스 계정 및 관련 IAM, `scribeflow-google-client-secret`·`scribeflow-oauth-seed`·구형 앱 전용 인증 비밀. 전용 CLI 프로필 버킷 및 Remote OAuth·Desktop 설정용 앱 비밀도 포함합니다. Firestore·이미지 및 복구 정책이 없는 버킷 삭제는 되돌릴 수 없습니다.
+   제거 범위: `scribeflow-mcp` Cloud Run 서비스, `scribeflow-transcribe` Job, `scribeflow-oauth` Firestore 데이터베이스·OAuth 로그인 상태, `scribeflow` Artifact Registry 저장소와 이미지, `scribeflow-worker`·`scribeflow-gateway` 서비스 계정 및 관련 IAM, `scribeflow-google-client-secret`·`scribeflow-oauth-seed`·구형 앱 전용 인증 비밀. 비공개 Workspace CLI 버킷 및 Remote OAuth·Desktop 설정용 앱 비밀도 포함합니다. Firestore·이미지 및 복구 정책이 없는 버킷 삭제는 되돌릴 수 없습니다.
 
 3. **Google Auth Platform**의 [클라이언트](https://console.cloud.google.com/auth/clients)에서 ScribeFlow 전용 OAuth **웹 및 데스크톱 클라이언트**를 삭제합니다. 브랜드·테스트 사용자 설정은 프로젝트에 남을 수 있으나, 공용 프로젝트라면 다른 앱을 위해 보존하세요.
 4. **Secret Manager**: 전사 API 키를 저장한 Secret은 *ScribeFlow 전용이고 더 이상 필요하지 않은 경우에만* 수동으로 삭제합니다. 다른 서비스가 사용하는 기존 비밀이면 유지합니다. **OpenAI API 키도** 다른 용도가 없다면 [OpenAI 대시보드](https://platform.openai.com/api-keys)에서 별도로 폐기합니다. rclone 인증 설정도 다른 프로그램에서 사용한다면 유지합니다.
 5. **과금·잔여 리소스**: [예산 알림](https://console.cloud.google.com/billing/budgets), Cloud Build 스테이징 스토리지, Cloud Logging 및 기타 Google Cloud 자원을 검토합니다. 공용 결제 계정·공용 Cloud Shell 설정은 자동 삭제하지 않습니다.
 6. **Google Cloud 프로젝트 자체 폐기(선택):** 이 프로젝트에 ScribeFlow 외의 데이터나 서비스가 없다는 것을 확인한 뒤 [리소스 관리자](https://console.cloud.google.com/cloud-resource-manager)에서 **해당 프로젝트를 종료**하면 남은 프로젝트 소유 자원도 정리할 수 있습니다. 프로젝트 삭제는 광범위하게 파괴적이므로 앱 제거 스크립트가 자동 수행하지 않습니다. Google Cloud 결제 계정과 OpenAI 계정은 별도입니다.
-7. **로컬 인증 및 설치물**: 모든 연결을 해제하고 실제로 Google 권한을 철회할 때에는 ScribeFlow 전용 OAuth 인증 파일(기본 `~/.config/scribeflow/oauth/authorized-user.json`)과 전용 native CLI 프로필(기본 `~/.config/scribeflow/gwscli-home`)을 함께 정리합니다. 공식 `gwscli auth logout`은 토큰 철회도 수행하므로 다른 호스트가 같은 권한을 사용하지 않는지 먼저 확인하고, 해당 전용 HOME과 XDG_CONFIG_HOME에서만 실행합니다. `SCRIBEFLOW_DRIVE_CREDENTIALS`, `SCRIBEFLOW_GWSCLI_HOME`, `SCRIBEFLOW_CACHE_DIR`를 별도 설정했다면 실제 앱 소유 경로를 확인하세요. 철회된 토큰 기록을 앱 백업에 남기지 않습니다. 설치물까지 제거하는 경우 실행 중인 전사가 없을 때 `scribeflow auth remove`(macOS 전용), `uv tool uninstall scribeflow`, 소스 체크아웃·전용 캐시를 정리합니다. 공용 인증과 도구, **사용자 원본 오디오 및 완성된 TXT·Markdown**은 자동 삭제하지 않습니다.
+7. **로컬 인증 및 설치물**: 모든 연결을 해제하고 실제로 Google 권한을 철회할 때에는 ScribeFlow 전용 OAuth 인증 파일(기본 `~/.config/scribeflow/oauth/authorized-user.json`)을 정리합니다. 이전 버전에서 만든 `~/.config/scribeflow/gwscli-home`은 더 이상 사용하지 않으므로 함께 제거할 수 있습니다. `SCRIBEFLOW_DRIVE_CREDENTIALS`, `SCRIBEFLOW_GWSCLI_PATH`, `SCRIBEFLOW_CACHE_DIR`를 별도 설정했다면 실제 앱 소유 경로를 확인하세요. 철회된 토큰 기록을 앱 백업에 남기지 않습니다. 설치물까지 제거하는 경우 실행 중인 전사가 없을 때 `scribeflow auth remove`(macOS 전용), `uv tool uninstall scribeflow`, 소스 체크아웃·전용 캐시를 정리합니다. 공용 인증과 도구, **사용자 원본 오디오 및 완성된 TXT·Markdown**은 자동 삭제하지 않습니다.
 
 포트폴리오로 보존하려면 **GitHub의 공개 소스 저장소는 그대로 두세요.** GitHub 저장소는 Cloud Run 인스턴스·로컬 설치와 별개입니다.
