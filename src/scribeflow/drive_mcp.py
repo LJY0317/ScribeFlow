@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from pathlib import Path
 DRIVE_MCP_URL = "https://drivemcp.googleapis.com/mcp/v1"
 PROTOCOL_VERSION = "2026-07-28"
 _MIB = 1024 * 1024
+_MARKDOWN_ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])")
 
 
 class DriveMCPError(RuntimeError):
@@ -57,6 +59,11 @@ class DriveApprovalChallenge(DriveApprovalRequired):
         self.argument_digest = _argument_digest(args)
         self.result = result
         self.document_version = None
+
+
+def is_google_doc(record: dict) -> bool:
+    """A converted copy: readable text, but not a file ScribeFlow can replace in place."""
+    return record.get("mimeType") == "application/vnd.google-apps.document"
 
 
 def quote_query(value: str) -> str:
@@ -219,6 +226,11 @@ class DriveMCP:
         return self._transfer("download", record, destination)
 
     def read_blob(self, record: dict) -> bytes:
+        """Read a stored file exactly, or a Google Doc as the text it was made from."""
+        if is_google_doc(record):
+            text = self.call("read_file_content", {"fileId": record["id"]}, response_limit=32 * _MIB).get("fileContent")
+            # Google returns Markdown, which escapes the punctuation of the original text.
+            return _MARKDOWN_ESCAPE.sub(r"\1", text or "").encode()
         return self._transfer("read_blob", record)
 
     def create_text(self, parent_id: str, name: str, data: bytes, mime_type: str) -> dict:

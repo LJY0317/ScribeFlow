@@ -267,6 +267,19 @@ class DriveTranscriptionTests(unittest.TestCase):
         self.update_transcript.assert_not_called()
         self.create_transcript.assert_not_called()
 
+    def test_google_doc_copy_is_reused_but_never_edited(self):
+        copy = {**self.target, "id": "document_copy", "title": "sample", "mimeType": "application/vnd.google-apps.document"}
+        self.sibling_transcripts.return_value = []
+        self.read_transcript.return_value = self.old_text
+        self.drive.search.return_value = [copy]
+        result = self.run_drive()
+        self.assertEqual((result["status"], result["output_format"]), ("skipped_existing", "google_doc"))
+        self.assertNotIn("upgrade_candidate_model", result)
+        self.update_transcript.assert_not_called()
+        # Beside the original file, the copy is not a second result.
+        self.drive.search.return_value = [copy, {**self.target, "title": "sample.txt"}]
+        self.assertEqual(self.run_drive()["transcript_file_id"], self.target["id"])
+
     def test_moved_different_model_is_not_mistaken_for_requested_variant(self):
         self.find_transcripts_by_name.return_value = [dict(self.target, title="renamed.txt")]
         self.read_transcript.return_value = stamp_transcript("Gemini speech", self.sha,
@@ -292,6 +305,8 @@ class DriveTranscriptionTests(unittest.TestCase):
             "plain": (dict(title="a.txt", mimeType="text/plain", capabilities=can), footer),
             "renamed": (dict(title="no extension", mimeType="text/plain", capabilities=can), footer),
             "noted": (dict(title="b.md", mimeType="application/octet-stream", capabilities=can), footer + "\nmy later note\n"),
+            "doc": (dict(title="converted", mimeType="application/vnd.google-apps.document", capabilities=can),
+                    "speech\n\n<!-- ScribeFlow SHA256: " + "a" * 64 + " -->\n\n  "),
             "notes": (dict(title="c.txt", mimeType="text/plain", capabilities=can), "about ScribeFlow SHA256"),
             "audio": (dict(title="d.m4a", mimeType="audio/mp4", capabilities=can), "\udcff\udcfe"),
             "gone": (dict(title="f.txt", mimeType="text/plain", trashed=True), None),
@@ -308,11 +323,11 @@ class DriveTranscriptionTests(unittest.TestCase):
         self.drive.call.side_effect = write
         result = trash_transcripts(self.drive, ["refused", *files])
         self.assertEqual({item["transcript_file_id"]: item["status"] for item in result["files"]}, {
-            "plain": "trashed", "renamed": "trashed", "noted": "trashed", "gone": "trashed",
+            "plain": "trashed", "renamed": "trashed", "noted": "trashed", "doc": "trashed", "gone": "trashed",
             "notes": "not_a_transcript", "audio": "not_a_transcript", "refused": "failed"})
         self.assertFalse(result["ok"])
         self.assertEqual([c.args for c in self.drive.call.call_args_list],
-                         [("trash_file", {"fileId": x}) for x in ("refused", "plain", "renamed", "noted")])
+                         [("trash_file", {"fileId": x}) for x in ("refused", "plain", "renamed", "noted", "doc")])
 
     def test_same_title_recording_keeps_both_transcripts(self):
         other = stamp_transcript("Other speech", "b" * 64, replace(self.metadata, source_filename="sample.mp4"))

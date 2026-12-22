@@ -14,8 +14,8 @@ from . import __version__
 from .models import MODELS
 
 _FOOTER = re.compile(
-    r"^(?:<!-- ScribeFlow Metadata: (?P<metadata>[^\r\n]*) -->\r?\n)?"
-    r"<!-- ScribeFlow SHA256: (?P<sha256>[0-9a-f]{64}) -->\s*\Z",
+    r"^(?:<!-- ScribeFlow Metadata: (?P<metadata>[^\r\n]*) -->\s*\n)?"
+    r"<!-- ScribeFlow SHA256: (?P<sha256>[0-9a-f]{64}) -->[ \t]*\r?$",
     re.MULTILINE,
 )
 _MODEL_DETAILS = re.compile(
@@ -26,6 +26,19 @@ _MODEL_DETAILS = re.compile(
 
 
 _BODY_DIGEST = re.compile(r" \| Transcript SHA256: ([0-9a-f]{64})(?= \|)")
+
+
+def _footer(transcript: str) -> re.Match | None:
+    """The last footer identifies the transcript; notes may follow it."""
+    match = None
+    for match in _FOOTER.finditer(transcript):
+        pass
+    return match
+
+
+def _body(transcript: str, footer: re.Match) -> str:
+    # Notes after the footer belong to the body, so they count as a manual edit.
+    return transcript[:footer.start()] + transcript[footer.end():].strip()
 
 
 def _body_sha256(body: str) -> str:
@@ -50,9 +63,9 @@ def can_upgrade_transcript(transcript: str, current_model: str) -> bool:
     """
     if not model_upgrade_recommended(transcript_model(transcript), current_model):
         return False
-    footer = _FOOTER.search(transcript)
+    footer = _footer(transcript)
     digest = _BODY_DIGEST.search(footer["metadata"] or "")
-    return bool(digest and digest[1] == _body_sha256(transcript[:footer.start()]))
+    return bool(digest and digest[1] == _body_sha256(_body(transcript, footer)))
 
 
 @dataclass(frozen=True)
@@ -70,19 +83,14 @@ class TranscriptMetadata:
 
 
 def source_fingerprint(transcript: str) -> str | None:
-    """Return the source audio SHA-256 only when the *last* line is valid."""
-    match = _FOOTER.search(transcript)
+    """Return the source SHA-256 recorded in the transcript footer."""
+    match = _footer(transcript)
     return match["sha256"] if match else None
-
-
-def contains_footer(text: str) -> bool:
-    """Recognize a transcript even when notes were added below its footer."""
-    return bool(re.search(r"^<!-- ScribeFlow SHA256: [0-9a-f]{64} -->[ \t]*\r?$", text, re.MULTILINE))
 
 
 def transcript_model(transcript: str) -> dict | None:
     """Read recorded model details from current TXT; legacy SHA-only TXT has none."""
-    footer = _FOOTER.search(transcript)
+    footer = _footer(transcript)
     model = _MODEL_DETAILS.search(footer["metadata"] or "") if footer else None
     if model is None:
         return None
@@ -94,20 +102,20 @@ def transcript_model(transcript: str) -> dict | None:
 
 def transcript_source_name(transcript: str) -> str | None:
     """Read the recorded file name; SHA-only transcripts have none."""
-    footer = _FOOTER.search(transcript)
+    footer = _footer(transcript)
     match = re.search(r"Source: (\"(?:[^\"\\]|\\.)*\") \|", footer["metadata"] or "") if footer else None
     return json.loads(match[1]) if match else None
 
 
 def transcript_detail(transcript: str) -> str:
-    footer = _FOOTER.search(transcript)
+    footer = _footer(transcript)
     match = re.search(r" \| Transcript SHA256: [0-9a-f]{64} \| Detail: (speakers_and_words|speakers|words)(?= \| Provider:)", footer["metadata"] or "") if footer else None
     return match[1] if match else "plain"
 
 
 def transcript_run(transcript: str) -> dict | None:
     """Read the versioned run metadata; legacy settings remain unknown."""
-    footer = _FOOTER.search(transcript)
+    footer = _footer(transcript)
     if not footer:
         return None
     match = re.search(r" \| Run: (\{[^|]*\}) \| Transcript SHA256:",
@@ -170,7 +178,8 @@ def provider_observations(response, *, gemini: bool) -> dict:
 
 def strip_transcript_footer(transcript: str) -> str:
     """Remove the current or legacy footer for speech-only comparisons."""
-    return _FOOTER.sub("", transcript)
+    footer = _footer(transcript)
+    return _body(transcript, footer) if footer else transcript
 
 
 def stamp_transcript(

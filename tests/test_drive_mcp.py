@@ -211,6 +211,20 @@ class DriveMCPTests(unittest.TestCase):
             self.assertNotIn("private", str(caught.exception))
             connected.call_tool.assert_awaited_once()
 
+    def test_google_doc_is_read_as_the_transcript_it_was_made_from(self):
+        from scribeflow.provenance import source_fingerprint, transcript_run
+        # The exact form Google returned for a converted transcript.
+        text = ('\\[00:00:00–00:00:06\\]\n\n합성 문장입니다.\n\n  \n\n'
+                '\\<\\!-- ScribeFlow Metadata: Source: "synthetic\\_test.mov" | Run: {"schema":1,"source\\_drive\\_file\\_id":"synthetic\\_id"}'
+                ' | Transcript SHA256: ' + "b" * 64 + ' | Provider: OpenAI --\\>\n\n'
+                '\\<\\!-- ScribeFlow SHA256: ' + "a" * 64 + ' --\\>\n\n  ')
+        with patch.object(self.drive, "call", return_value={"fileContent": text}) as call:
+            read = self.drive.read_blob({"id": "doc", "mimeType": "application/vnd.google-apps.document"}).decode()
+        self.assertEqual(call.call_args.args, ("read_file_content", {"fileId": "doc"}))
+        self.assertTrue(read.startswith("[00:00:00–00:00:06]"))
+        self.assertEqual(source_fingerprint(read), "a" * 64)
+        self.assertEqual(transcript_run(read)["source_drive_file_id"], "synthetic_id")
+
     def test_transfer_failure_keeps_its_stage_reason(self):
         from unittest.mock import Mock
         from scribeflow.drive_transfer import DriveTransferError

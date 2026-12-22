@@ -7,32 +7,54 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .drive_mcp import DriveApprovalRequired, DriveMCPError, quote_query
+from .drive_mcp import DriveApprovalRequired, DriveMCPError, is_google_doc, quote_query
 from .models import configured_model
 from .provenance import can_upgrade_transcript, source_fingerprint, transcript_detail, transcript_model, transcript_run
 
 
-TEXT_QUERY = "trashed = false and (mimeType = 'text/plain' or mimeType = 'text/markdown')"
+# Name each type: Google silently omits text files when "mimeType contains 'text/'"
+# is combined with another type by "or".
+TEXT_QUERY = ("trashed = false and (mimeType = 'text/plain' or mimeType = 'text/markdown' or "
+              "mimeType = 'application/vnd.google-apps.document')")
 _SHA = re.compile(r"[0-9a-f]{64}")
 _ID = re.compile(r"[A-Za-z0-9_-]{10,}")
 _READERS = 5
 
 
-def read_candidate(drive, record: dict) -> tuple[bytes, str | None] | None:
-    if (record.get("trashed") or record.get("mimeType") not in {"text/plain", "text/markdown"}
-            or Path(record.get("title", "")).suffix.lower() not in {".txt", ".md"}):
+def read_candidate(drive, record: dict) -> tuple[bytes, str] | None:
+    """The one rule for every feature: a readable text with a ScribeFlow footer is a transcript."""
+    if record.get("trashed"):
         return None
     data = drive.read_blob(record)
     try:
-        return data, source_fingerprint(data.decode("utf-8-sig"))
+        sha = source_fingerprint(data.decode("utf-8-sig"))
     except UnicodeError:
         return None
+    return (data, sha) if sha else None
+
+
+def record_format(record: dict) -> str:
+    if is_google_doc(record):
+        return "google_doc"
+    return "md" if Path(record["title"]).suffix.lower() == ".md" else "txt"
+
+
+def transcript_title(record: dict) -> str:
+    """Conversion to a Google Doc usually drops the extension of the original name."""
+    title = record.get("title", "")
+    if is_google_doc(record) and Path(title).suffix.lower() not in {".txt", ".md"}:
+        return title + ".txt"
+    return title
+
+
+def can_upgrade_record(record: dict, text: str, model: str) -> bool:
+    return not is_google_doc(record) and can_upgrade_transcript(text, model)
 
 
 def find_moved_matches(drive, names: tuple[str, ...], sha: str, *, exclude=()) -> list[tuple[dict, bytes]]:
     """Exact names survive moves; indexed SHA can also find renamed results.
 
-    Search hits are only candidates: the last-line digest must match. The
+    Search hits are only candidates: the footer digest must match. The
     provider's full-text index may lag or omit a file; this is not a global
     guarantee against duplicate billing. Never treat a failed read as absence.
     """
@@ -98,7 +120,7 @@ def list_transcriptions(drive, *, page_token: str = "", scope: str = "accessible
                 reason = "drive_error"
             failures[reason] += 1
             continue
-        if not candidate or not candidate[1]:
+        if not candidate:
             continue
         data, sha = candidate
         text = data.decode("utf-8-sig")
@@ -123,8 +145,8 @@ def list_transcriptions(drive, *, page_token: str = "", scope: str = "accessible
                       "shared_drive_id": record.get("sharedDriveId"),
                       "source_drive_file_id": recorded_id, "source_sha256": sha,
                       "model": transcript_model(text), "detail": transcript_detail(text),
-                      "output_format": Path(record["title"]).suffix.lower()[1:],
-                      "upgrade_candidate_model": default_model if can_upgrade_transcript(text, default_model) else None})
+                      "output_format": record_format(record),
+                      "upgrade_candidate_model": default_model if can_upgrade_record(record, text, default_model) else None})
     return {"transcriptions": items, "scope": scope, "search_mode": "all_text" if scan_all else "indexed",
             "next_page_token": page.get("nextPageToken") or None,
             "incomplete_search": bool(page.get("incompleteSearch")),

@@ -11,10 +11,11 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .cache import download_workspace
-from .drive_mcp import DriveMCP, DriveMCPError, quote_query
+from .drive_mcp import DriveMCP, DriveMCPError, is_google_doc, quote_query
+from .drive_history import can_upgrade_record, read_candidate, record_format, transcript_title
 from .engine import SUPPORTED_SUFFIXES
 from .models import configured_model
-from .provenance import can_upgrade_transcript, source_fingerprint, transcript_model
+from .provenance import source_fingerprint, transcript_model
 
 
 class LocalDriveCredential:
@@ -113,10 +114,8 @@ def scan_drive(folder: str, recursive: bool = False, limit: int = 50, *, include
     entries = drive.search("trashed = false and " + parent_filter)
     transcripts = {}
     for record in entries:
-        name = record.get("title", "")
-        if (record.get("fileSize") is not None
-                and record.get("mimeType") in {"text/plain", "text/markdown"}
-                and Path(name).suffix.lower() in {".txt", ".md"}):
+        name = transcript_title(record)
+        if (record.get("fileSize") is not None or is_google_doc(record)) and Path(name).suffix.lower() in {".txt", ".md"}:
             transcripts.setdefault((record.get("parentId"), name), []).append(record)
     audio = sorted(
         (r for r in entries if r.get("fileSize") is not None
@@ -149,10 +148,8 @@ def scan_drive(folder: str, recursive: bool = False, limit: int = 50, *, include
             data = ""
             if source_sha or (include_models and len(recorded) < limit):
                 fresh = _verified_record(drive, candidate) if source_sha else candidate
-                try:
-                    data = drive.read_blob(fresh).decode("utf-8-sig")
-                except UnicodeError:
-                    pass  # Unverified text is never eligible for auto-upgrade.
+                if found := read_candidate(drive, fresh):
+                    data = found[0].decode("utf-8-sig")
                 if source_sha:
                     _verified_record(drive, fresh)
             saved_sha = source_fingerprint(data)
@@ -162,11 +159,11 @@ def scan_drive(folder: str, recursive: bool = False, limit: int = 50, *, include
             states.append(state)
             if include_models and len(recorded) < limit:
                 recorded.append({**item, "transcript_drive_file_id": candidate["id"],
-                                 "output_format": Path(candidate["title"]).suffix.lower()[1:],
+                                 "output_format": record_format(candidate),
                                  "status": state, "model": transcript_model(data),
                                  "recorded_source_sha256": saved_sha,
                                  "upgrade_candidate": bool(state == "skipped_existing" and len(matches) == 1
-                                                           and can_upgrade_transcript(data, current_model))})
+                                                           and can_upgrade_record(candidate, data, current_model))})
         if "skipped_existing" in states:
             verified_count += 1
         else:

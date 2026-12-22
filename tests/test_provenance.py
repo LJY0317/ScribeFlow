@@ -84,18 +84,20 @@ class ProvenanceTests(unittest.TestCase):
                 self.assertEqual(can_upgrade_transcript(stamped, "gpt-transcribe"), expected)
                 self.assertFalse(can_upgrade_transcript(stamped, "unknown-new-model"))
                 self.assertFalse(can_upgrade_transcript(stamped.replace("speech", "edited"), "gpt-transcribe"))
+                self.assertFalse(can_upgrade_transcript(stamped + "note\n", "gpt-transcribe"))
                 legacy = re.sub(r" \| Transcript SHA256: [0-9a-f]{64}", "", stamped)
                 self.assertFalse(can_upgrade_transcript(legacy, "gpt-transcribe"))
         self.assertFalse(can_upgrade_transcript(stamp_transcript("speech", sha), "gpt-transcribe"))
 
-    def test_source_fingerprint_is_last_line_and_idempotent(self):
+    def test_source_fingerprint_survives_later_notes_and_is_idempotent(self):
         sha = hashlib.sha256(b"source").hexdigest()
         original = "안녕하세요.\n"
         stamped = stamp_transcript(original, sha)
         self.assertEqual(stamped, original + "\n<!-- ScribeFlow SHA256: " + sha + " -->\n")
         self.assertEqual(source_fingerprint(stamped), sha)
         self.assertEqual(stamp_transcript(stamped, sha), stamped)
-        self.assertIsNone(source_fingerprint(stamped + "다른 글\n"))
+        self.assertEqual(source_fingerprint(stamped + "나중에 적은 메모\n"), sha)
+        self.assertIsNone(source_fingerprint("본문에서 언급한 " + stamped.splitlines()[-1]))
         with self.assertRaises(ValueError):
             stamp_transcript(stamped, "a" * 64)
 

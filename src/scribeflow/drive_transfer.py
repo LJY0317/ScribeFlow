@@ -13,10 +13,13 @@ import re
 import subprocess
 import tempfile
 import threading
+from contextlib import nullcontext
 from pathlib import Path
 
 # ScribeFlow transcripts are text. Do not load an arbitrarily large candidate.
-MAX_TRANSCRIPT_BYTES = 10_000_000
+# The Gateway keeps temporary files in its 512 MiB of memory, so take turns.
+MAX_TRANSCRIPT_BYTES = 30_000_000
+_text_lock = threading.Lock()
 _MAX_CLI_BYTES = 64 * 1024 * 1024
 _FILE_ID = re.compile(r"[A-Za-z0-9_-]{10,}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -172,7 +175,7 @@ class WorkspaceTransfer:
         size = _size(record)
         if size > MAX_TRANSCRIPT_BYTES:
             raise DriveTransferError("The text file is too large to be a transcript.", reason="download_size_limit")
-        with tempfile.TemporaryDirectory(prefix="scribeflow-text-") as directory:
+        with _text_lock if size > 5_000_000 else nullcontext(), tempfile.TemporaryDirectory(prefix="scribeflow-text-") as directory:
             target = Path(directory) / "body"
             self._fetch(drive, record.get("id", ""), target, size, timeout=60)
             return target.read_bytes()

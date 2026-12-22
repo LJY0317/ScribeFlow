@@ -68,7 +68,7 @@ class WorkspaceTransferTests(unittest.TestCase):
             self.assertEqual(self.transfer.read_blob(self.drive, self.record), self.data)
         with self.cli(self.data) as run:
             with self.assertRaises(DriveTransferError) as caught:
-                self.transfer.read_blob(self.drive, {**self.record, "fileSize": "10000001"})
+                self.transfer.read_blob(self.drive, {**self.record, "fileSize": "30000001"})
             self.assertEqual(caught.exception.reason, "download_size_limit")
             with self.assertRaises(DriveTransferError):
                 self.transfer.read_blob(self.drive, {**self.record, "id": "../unsafe/file/id"})

@@ -8,14 +8,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .cloud_run import normalize_output_format, normalize_transcription_model, normalize_transcription_detail, transcription_variant
-from .drive_mcp import DriveApprovalChallenge, DriveApprovalRequired, DriveMCP, DriveMCPError, quote_query
-from .drive_history import find_moved_matches, read_candidate as _read_candidate
+from .drive_mcp import DriveApprovalChallenge, DriveApprovalRequired, DriveMCP, DriveMCPError, is_google_doc, quote_query
+from .drive_history import can_upgrade_record, find_moved_matches, read_candidate as _read_candidate, record_format, transcript_title
 from .engine import SUPPORTED_SUFFIXES
 from .models import configured_model, model_spec
 from .media import MediaError, Origin, extract_audio
 from .linked_drive import can_add_to_folder
 from .pipeline import transcribe
-from .provenance import can_upgrade_transcript, contains_footer, model_upgrade_recommended, source_fingerprint, transcript_model, transcript_detail, transcript_source_name
+from .provenance import model_upgrade_recommended, source_fingerprint, transcript_model, transcript_detail, transcript_source_name
 
 
 class DriveTranscriptionError(ValueError):
@@ -28,7 +28,7 @@ class DriveTranscriptionError(ValueError):
 
 def _output(record: dict, status: str, model: str | None = None) -> dict:
     file_id = record["id"]
-    return {"ok": True, "status": status, "output_format": Path(record["title"]).suffix.lower()[1:],
+    return {"ok": True, "status": status, "output_format": record_format(record),
             "transcript_file_id": file_id, "url": f"https://drive.google.com/file/d/{file_id}/view",
             "model": model, "transcript_name": record["title"],
             "transcript_parent_id": record.get("parentId")}
@@ -40,7 +40,7 @@ def _reuse_output(record: dict, data: bytes, requested_model: str, source: dict)
     result = _output(record, "skipped_existing", recorded_model)
     result.update(requested_model=requested_model, detail=transcript_detail(text),
                   source_parent_id=source.get("parentId"))
-    if can_upgrade_transcript(text, requested_model):
+    if can_upgrade_record(record, text, requested_model):
         result["upgrade_candidate_model"] = requested_model
     return result
 
@@ -68,20 +68,22 @@ def _belongs_to_another_recording(drive: DriveMCP, records: list[dict], name: st
     """Only an identified transcript of a differently named file may be stepped around."""
     for record in records:
         candidate = _read_candidate(drive, record)
-        recorded = transcript_source_name(candidate[0].decode("utf-8-sig")) if candidate and candidate[1] else None
+        recorded = transcript_source_name(candidate[0].decode("utf-8-sig")) if candidate else None
         if recorded is None or recorded == name:
             return False
     return True
 
 
 def _one(matches: list[tuple[dict, bytes]]) -> tuple[dict, bytes] | None:
+    # A converted copy beside its original file is not a second result.
+    matches = [match for match in matches if not is_google_doc(match[0])] or matches
     if len(matches) > 1:
         raise DriveTranscriptionError("ambiguous_existing", "Multiple existing transcripts match the recording; select a transcript file ID.")
     return matches[0] if matches else None
 
 
 def _editable(record: dict) -> bool:
-    return (bool(record.get("capabilities", {}).get("canEdit"))
+    return (not is_google_doc(record) and bool(record.get("capabilities", {}).get("canEdit"))
             and not record.get("readOnly") and not record.get("trashed")
             and bool(record.get("etag")))
 
@@ -190,8 +192,7 @@ def publish_prepared(drive: DriveMCP, draft: PublicationDraft, *, reconcile: boo
 def _trash_candidate(drive: DriveMCP, file_id: str) -> tuple[dict, bool]:
     """The footer alone decides; Google enforces the account's own permissions."""
     record = drive.metadata(file_id)
-    return record, bool(record.get("trashed")) or contains_footer(
-        drive.read_blob(record).decode("utf-8-sig", errors="ignore"))
+    return record, bool(record.get("trashed") or _read_candidate(drive, record))
 
 
 def trash_transcripts(drive: DriveMCP, file_ids: list[str]) -> dict:
@@ -297,7 +298,7 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
             # Avoid a paid upgrade if any verified existing result is already
             # reusable (same, unknown, higher, or manually edited model output).
             reusable = [match for match in matches
-                        if not can_upgrade_transcript(match[1].decode("utf-8-sig"), model)]
+                        if not can_upgrade_record(match[0], match[1].decode("utf-8-sig"), model)]
             candidates = reusable or matches
             preferred = [match for match in candidates if match[0]["title"] == desired]
             match = _one(preferred or candidates)
@@ -327,7 +328,7 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
                     if (transcript_detail(text) == detail and
                             (old_model == model or (not spec.separate_output and
                              (model_upgrade_recommended(transcript_model(text), model) or
-                              (old_model is None and record["title"] in names))))):
+                              (old_model is None and transcript_title(record) in names))))):
                         compatible.append((record, data))
                 preferred = [match for match in compatible if match[0]["title"] == desired]
                 moved_match = _one(preferred or compatible)

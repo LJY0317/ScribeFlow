@@ -283,7 +283,7 @@ def create_server():
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
     async def list_transcriptions(page_token: str = "", scope: Literal["accessible", "owned"] = "accessible",
                                   scan_all: bool = False) -> dict:
-        """List currently accessible ScribeFlow TXT/MD files, including moved, shared and folderless files.
+        """List currently accessible ScribeFlow transcripts, including moved, shared and folderless files and Google Docs copies.
 
         Each page checks real footers, not just file names; no inference or write.
         Scope 'owned' limits results to files owned by this Google account, not
@@ -474,9 +474,9 @@ def create_server():
 
     @server.tool(
         description=("Move ScribeFlow transcripts to Google Drive Trash. "
-                     "Any file containing a ScribeFlow footer qualifies, including renamed, moved, edited or older ones. "
+                     "Any text file containing a ScribeFlow footer qualifies, including renamed, moved, edited or older ones and copies converted to Google Docs. "
                      "Use only when the user asks to delete transcripts; for a group, list the matching files with list_transcriptions and confirm them first. "
-                     "Recordings, videos, Google Docs and files without the footer are refused individually. Nothing is deleted permanently: "
+                     "Recordings, videos and other files without the footer are refused individually. Google itself asks the user to allow each file. Nothing is deleted permanently: "
                      "the user can restore files from Trash until Google removes them after 30 days. "
                      "A later transcription of the same recording incurs a new provider charge. "
                      "Report each file's actual status. Never invent an approval."),
