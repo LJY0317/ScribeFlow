@@ -144,7 +144,17 @@ class FirestoreEmulatorTests(scenarios.LocalOAuthTests):
                 await asyncio.to_thread(publication.begin, execution, "same-owner", "txt")
                 await asyncio.to_thread(publication.stage, execution, "same-owner", draft)
             stale = await asyncio.to_thread(claims.read_pending, "execution-a")
+            receipt = {"result": "created", "transcript_file_id": "synthetic-output"}
+            for execution, publication in (("finished-a", a), ("finished-b", b)):
+                await asyncio.to_thread(claims.write_result, execution, "same-owner", receipt, connection=publication.binding)
+                await asyncio.to_thread(publication.begin, execution, "same-owner", "txt")
+                done = await asyncio.to_thread(publication.stage, execution, "same-owner", draft)
+                self.assertIsNotNone(await asyncio.to_thread(
+                    publication.transition, execution, done, "done", {"ok": True, "status": "created"}))
             await self.store.revoke_grant(first)
+            for read in (claims.read_result, claims.read_pending):
+                self.assertIsNone(await asyncio.to_thread(read, "finished-a"))
+                self.assertIsNotNone(await asyncio.to_thread(read, "finished-b"))
             a_doc = await asyncio.to_thread(claims.read_pending, "execution-a")
             b_doc = await asyncio.to_thread(claims.read_pending, "execution-b")
             self.assertEqual(a_doc["fields"]["state"]["stringValue"], "revoked")

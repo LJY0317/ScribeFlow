@@ -157,12 +157,16 @@ class FirestoreJobClaims:
     def read_pending(self, execution: str) -> dict | None:
         return self.read(self._pending_key(execution))
 
-    def write_result(self, execution: str, owner: str, result: dict) -> None:
+    def write_result(self, execution: str, owner: str, result: dict, *, connection: str = "") -> None:
         """One small receipt per execution, governed by the native Firestore TTL."""
+        from .cloud_publication import CONNECTION_FIELD
+
         fields = _starting_document(int(time.time()), owner)["fields"]
+        # Lets revocation of the originating connection delete this receipt.
+        binding = {CONNECTION_FIELD: {"stringValue": connection}} if connection else {}
         response = self.session.request(
             "PATCH", self._document_url(self._result_key(execution)),
-            json={"fields": {"owner": fields["owner"], "expires_at": fields["expires_at"],
+            json={"fields": {**binding, "owner": fields["owner"], "expires_at": fields["expires_at"],
                              "result": {"stringValue": json.dumps(result, ensure_ascii=False)}}},
             timeout=20,
         )

@@ -201,6 +201,7 @@ class CloudPublicationStore:
         fields["state"] = {"stringValue": state}
         if state in ("done", "revoked"):
             fields.pop("draft", None)
+        if state == "revoked":
             fields.pop(CONNECTION_FIELD, None)
         if state == "done":
             # Keep only the same small public receipt fields as existing jobs.

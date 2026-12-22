@@ -151,12 +151,20 @@ class LocalOAuthTests(unittest.IsolatedAsyncioTestCase):
             await self.other_store.put_many([key], [{"encrypted": "stale batch"}], collection=UPSTREAM_COLLECTION, ttl=60)
         self.assertEqual(await self.store.get("unrelated", collection=UPSTREAM_COLLECTION), {"encrypted": "another grant"})
 
+    async def test_unused_credentials_expire_but_each_refresh_extends_them(self):
+        key, day = "idle-grant", 86400
+        await self.store.put(key, {"encrypted": "synthetic"}, collection=UPSTREAM_COLLECTION, ttl=365 * day)
+        first = (await self.raw_document(UPSTREAM_COLLECTION, key))["delete_at"]
+        self.assertAlmostEqual((first - datetime.now(timezone.utc)).total_seconds(), 90 * day, delta=60)
+        await self.store.put(key, {"encrypted": "refreshed"}, collection=UPSTREAM_COLLECTION, ttl=365 * day)
+        self.assertGreater((await self.raw_document(UPSTREAM_COLLECTION, key))["delete_at"], first)
+
     async def test_cleanup_failure_never_undoes_confirmed_revocation(self):
         key = "sf-oauth-v2-" + "a" * 64 + "__" + "b" * 43
         await self.store.put(key, {"encrypted": "synthetic"}, collection=UPSTREAM_COLLECTION, ttl=60)
         old_version = await self.store.grant_version(key)
         await self.other_store.put(key, {"encrypted": "newer"}, collection=UPSTREAM_COLLECTION, ttl=60)
-        with patch.object(self.store, "_discard_connection_drafts", new=AsyncMock(side_effect=RuntimeError("synthetic failure"))) as cleanup:
+        with patch.object(self.store, "_discard_connection_records", new=AsyncMock(side_effect=RuntimeError("synthetic failure"))) as cleanup:
             self.assertFalse(await self.store.revoke_grant(key, expected_version=old_version))
             cleanup.assert_not_awaited()
             with self.assertLogs("scribeflow.cloud_oauth", level="WARNING"):

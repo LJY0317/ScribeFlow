@@ -4,7 +4,7 @@ from pathlib import Path
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import ANY, MagicMock, Mock, patch
 
 from scribeflow.cloud_worker import main, run_job
 from scribeflow.cloud_grant import ConnectionRevoked, ConnectionCheckFailed
@@ -179,6 +179,15 @@ class CloudWorkerTests(unittest.TestCase):
                  patch("scribeflow.cloud_worker._publish_result") as publish, patch("sys.stdout"), patch("sys.stderr"):
                 self.assertEqual(main(), 1)
                 self.assertIn(code, str(publish.call_args))
+
+    def test_receipt_names_the_connection_that_created_it(self):
+        from scribeflow.cloud_grant import denial_key
+        with patch("scribeflow.cloud_worker.DriveCredential.open", return_value=MagicMock(connection_grant="grant")), \
+             patch.dict("os.environ", {"SCRIBEFLOW_LINKED_DRIVE_ENVELOPE": "sealed", "SCRIBEFLOW_SOURCE_FILE_ID": "a" * 25}), \
+             patch("scribeflow.cloud_worker.run_job", return_value={"ok": True, "status": "created"}), \
+             patch("scribeflow.cloud_worker._publish_result") as publish, patch("sys.stdout"):
+            self.assertEqual(main(), 0)
+        self.assertEqual(publish.call_args.args[1], denial_key("grant"))
 
     def test_result_record_failure_does_not_invalidate_saved_transcript(self):
         file_id = "text_" + "a" * 25

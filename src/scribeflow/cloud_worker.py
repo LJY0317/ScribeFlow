@@ -19,7 +19,7 @@ from .linked_drive import DriveCredential
 from .pipeline import NoSpeechDetectedError
 from .models import configured_model, model_spec
 from .gemini_transcribe import GeminiTranscriptionError
-from .cloud_grant import GrantCheckpoint, ConnectionRevoked, ConnectionCheckFailed, valid_grant_key
+from .cloud_grant import GrantCheckpoint, ConnectionRevoked, ConnectionCheckFailed, denial_key, valid_grant_key
 
 
 @contextmanager
@@ -121,7 +121,16 @@ def _execution_resource() -> str | None:
     return f"projects/{project}/locations/{region}/jobs/{job}/executions/{execution}"
 
 
-def _publish_result(summary: dict) -> None:
+def _connection_binding() -> str:
+    """Read before the job starts: the envelope is not reopenable near token expiry."""
+    try:
+        return denial_key(DriveCredential.open(os.environ["SCRIBEFLOW_LINKED_DRIVE_ENVELOPE"],
+                                               os.environ["SCRIBEFLOW_SOURCE_FILE_ID"].strip()).connection_grant)
+    except Exception:
+        return ""  # run_job reports the actual failure; that receipt names no file.
+
+
+def _publish_result(summary: dict, connection: str = "") -> None:
     resource = _execution_resource()
     if resource is None:
         return
@@ -132,11 +141,12 @@ def _publish_result(summary: dict) -> None:
     credentials, _ = default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
     with AuthorizedSession(credentials) as session:
         FirestoreJobClaims(os.environ["GOOGLE_CLOUD_PROJECT"], session).write_result(
-            resource, os.environ.get("SCRIBEFLOW_REQUEST_OWNER", ""), summary,
+            resource, os.environ.get("SCRIBEFLOW_REQUEST_OWNER", ""), summary, connection=connection,
         )
 
 
 def main() -> int:
+    connection = _connection_binding()
     try:
         result = run_job()
     except Exception as exc:
@@ -162,7 +172,7 @@ def main() -> int:
         result = {"ok": False, "status": "failed", "error_code": code}
     summary = _result_summary(result)
     try:
-        _publish_result(summary)
+        _publish_result(summary, connection)
     except Exception as exc:
         # A failed receipt write must not turn a published transcript into a failed job.
         print(json.dumps({"result_record_error": type(exc).__name__}), file=sys.stderr)

@@ -42,6 +42,12 @@ _TOMBSTONE_TTL = timedelta(days=1)
 # grant document. Keep it past the normal one-year downstream refresh lifetime
 # and the stored grant's expiry. Reuse the existing collection/TTL policy.
 _DENIAL_TTL = timedelta(days=366)
+# A host can disconnect without telling this server. Active connections rewrite
+# their record on every token refresh, so only abandoned credentials expire.
+_IDLE_TTL = timedelta(days=90)
+
+
+_CLEANUP_LIMIT = 1000  # far above one connection's seven-day receipts
 
 
 class GrantRevoked(PermissionError):
@@ -116,43 +122,47 @@ class RevocableFirestoreStore(FirestoreStore):
             # Authorization is already denied. A failed cleanup must not undo
             # revocation; bounded ciphertext expiry remains the fallback.
             try:
-                await self._discard_connection_drafts(key)
+                await self._discard_connection_records(key)
             except Exception as exc:
-                logger.warning("Revoked publication cleanup incomplete (%s)", type(exc).__name__)
+                logger.warning("Revoked connection cleanup incomplete (%s)", type(exc).__name__)
         return revoked
 
-    async def _discard_connection_drafts(self, key):
+    async def _discard_connection_records(self, key):
         from google.api_core.exceptions import Aborted, FailedPrecondition, NotFound
         from .cloud_dedup import COLLECTION
         from .cloud_publication import CONNECTION_FIELD
 
         binding = denial_key(key)
-        # No transcript body or ciphertext is read. Query only the selected
-        # connection's bounded temporary documents after the denial commits.
+        # No transcript body or ciphertext is read. Delete the selected
+        # connection's finished receipts; keep only a minimal marker for an
+        # unfinished paid job so that it cannot be started twice.
         query = self._client.collection(COLLECTION).where(
             filter=firestore.FieldFilter(CONNECTION_FIELD, "==", binding)
-        ).select([CONNECTION_FIELD, "state"]).limit(100)
+        ).select([CONNECTION_FIELD, "state"]).limit(_CLEANUP_LIMIT)
         count = 0
         async for snapshot in query.stream(timeout=15):
             count += 1
             ref = snapshot.reference
             for _ in range(3):
                 fields = snapshot.to_dict() or {}
-                if fields.get(CONNECTION_FIELD) != binding or fields.get("state") == "done":
+                if fields.get(CONNECTION_FIELD) != binding:
                     break
+                unchanged = self._client.write_option(last_update_time=snapshot.update_time)
                 try:
-                    await ref.update({"state": "revoked", "draft": firestore.DELETE_FIELD,
-                                      CONNECTION_FIELD: firestore.DELETE_FIELD},
-                                     option=self._client.write_option(last_update_time=snapshot.update_time), timeout=10)
+                    if fields.get("state") in (None, "done"):
+                        await ref.delete(option=unchanged, timeout=10)
+                    else:
+                        await ref.update({"state": "revoked", "draft": firestore.DELETE_FIELD,
+                                          CONNECTION_FIELD: firestore.DELETE_FIELD}, option=unchanged, timeout=10)
                     break
                 except NotFound:
                     break
                 except (Aborted, FailedPrecondition):
                     snapshot = await ref.get(field_paths=[CONNECTION_FIELD, "state"], timeout=10)
             else:
-                logger.warning("Revoked publication cleanup raced; relying on draft expiry")
-        if count == 100:
-            logger.warning("Revoked publication cleanup reached its bounded scan limit")
+                logger.warning("Revoked connection cleanup raced; relying on record expiry")
+        if count == _CLEANUP_LIMIT:
+            logger.warning("Revoked connection cleanup reached its bounded scan limit")
 
     async def _get_managed_entry(self, *, key, collection=None):
         if collection != UPSTREAM_COLLECTION:
@@ -171,6 +181,8 @@ class RevocableFirestoreStore(FirestoreStore):
         ref = self._grant_ref(key)
         denial = self._grant_ref(self._denial_key(key))
         data = self._serialization_adapter.dump_dict(entry=managed_entry)
+        idle_expiry = datetime.now(timezone.utc) + _IDLE_TTL
+        data["delete_at"] = min(data.get("delete_at") or idle_expiry, idle_expiry)
 
         @firestore.async_transactional
         async def write(transaction):
