@@ -27,21 +27,11 @@ cd ~/ScribeFlow
 
 로컬 CLI도 동일한 Drive 전사 코드를 사용하며, 음성은 공식 Workspace CLI로 다운로드합니다. 직접 REST 및 rclone fallback은 없습니다. [README의 연결 방법](../README.md)을 참고하세요.
 
-**검증 상태:** 공식 Drive MCP 조회·검색·작은 파일 다운로드·TXT/MD 생성과 조건부 갱신, 공식 Workspace CLI 대용량 음성 다운로드, GPT 전사 및 TXT 생성과 완료 상태 조회, 영상의 음성 전사, 전사문의 휴지통 이동, Google Docs로 변환한 전사문의 이력 조회를 실제 환경에서 확인했습니다. 수 GB 크기의 영상은 아직 실제로 시험하지 않았습니다. 최신 연결별 Worker에서 241,876,404바이트 녹음의 SHA-256을 확인하고 기존 전사문을 새 추론이나 Drive 쓰기 없이 재사용했습니다. 연결별 초안 보호와 공식 Firestore 조건부 commit API는 에뮬레이터에서 검증했고, 실제 운영의 작업 예약 및 재사용 전용 실행도 확인했습니다. 검증된 현재 Gateway·Worker 설정을 실제 재적용한 후 기존 OAuth 연결·전사 이력·작업 영수증과 동일한 IAM 구성을 확인했습니다. 사용자 승인 복구, 실제 연결 해제 및 삭제된 인프라 전체의 재해 복구는 별도 확인이 필요합니다. 유료 전사를 단순 회귀 시험 때문에 반복하지 않습니다.
-
 ### 원격 대용량 전송
 
-검색·파일 정보·전사문 저장은 공식 Drive MCP가, **저장된 파일의 내용 읽기는 모두 공식 Workspace CLI(`gwscli`)가** 담당합니다. 내려받을 파일이 없는 Google Docs 전사문만 공식 Drive MCP의 `read_file_content`로 읽습니다. 녹음, 재사용·교체를 확인할 기존 TXT/Markdown, Gateway의 전사 이력 조회와 저장 복구가 같은 코드를 사용합니다. MCP의 `download_file_content`와 그 10 MB 제한은 사용하지 않습니다.
+파일 내용은 배포 스크립트가 준비하는 공식 Workspace CLI(`gwscli`)로 내려받으므로 계정별 추가 로그인이 필요 없습니다. 원격 서버는 9GB까지 처리하며, 더 큰 파일은 작업을 시작하지 않고 컴퓨터에서 처리하는 방법을 안내합니다. 동작 방식은 [내부 설계](design.md#drive-읽기와-쓰기)에 있습니다.
 
-- **인증:** 연결된 계정의 Google 액세스 토큰을 공식 환경변수 `GWSCLI_OAUTH_TOKEN`으로 CLI 자식 프로세스에만 전달합니다. 명령 인수·파일·로그에는 남기지 않으며, 매번 빈 임시 HOME을 사용하므로 다른 CLI 로그인을 쓰지 않습니다. 계정별 추가 로그인이나 프로필 등록이 필요 없습니다. Workspace CLI 1.0.24 이상과 AI 에이전트용 OAuth 클라이언트가 필요합니다.
-- **무결성:** 녹음은 크기와 전후 ETag를 확인하고 SHA-256을 계산한 뒤에만 전사로 넘깁니다. 텍스트 파일은 30 MB까지 읽으며 크기와 기록된 본문 지문을 확인합니다. 다운로드에 실패하면 유료 전사를 시작하지 않습니다.
-- **CLI 고정:** Google은 최신 버전만 하나의 가변 URL로 배포합니다. 설치·갱신 스크립트는 [검토된 릴리스](../scripts/gwscli-release.json)의 크기와 SHA-256을 확인해 프로젝트의 비공개 버킷 `PROJECT_ID-scribeflow-tools`에 해시 이름으로 보관하고, 두 서비스 계정에 읽기 권한만 부여합니다. Gateway와 Worker는 배포 설정 `SCRIBEFLOW_GWSCLI_SHA256`과 일치하는 사본만 실행합니다. 따라서 Google이 새 버전을 배포해도 운영 중인 설치는 멈추지 않습니다. 버킷에는 사용자 데이터나 토큰을 저장하지 않으며, 공개 이미지에 Google 바이너리를 재배포하지 않습니다.
-- **CLI 갱신:** 새 릴리스를 검토해 `scripts/gwscli-release.json`을 바꾸고 `python3 scripts/check-gwscli-release.py`로 확인한 뒤 갱신 스크립트를 실행합니다. 이전 사본은 복구용으로 남습니다. 처음 설치하는 시점에 공식 파일이 검토된 릴리스와 다르면 변경 전에 중단합니다.
-- **용량:** [Cloud Run 임시 디스크](https://docs.cloud.google.com/run/docs/configuring/jobs/ephemeral-disk)를 `/scratch`에 마운트하고, 원본 크기와 512 MiB 여유분을 확인합니다. 9GB를 넘는 파일은 작업을 시작하기 전에 거부하고 컴퓨터에서 처리하는 방법을 안내합니다. 영상은 음성을 꺼낸 즉시 삭제합니다. 기본 10 GiB 디스크에서 원본·분할 파일·캐시는 작업 종료 시 제거됩니다.
-
-원격 Worker는 Linux x86_64, 비루트, 단일 컨테이너·태스크, 자동 재시도 0회, 2700초 작업 제한을 사용합니다.
-
-**실패 코드:** `google_workspace_cli_unavailable`은 고정된 CLI를 읽거나 검증하지 못한 경우, `google_workspace_cli_error`는 파일 전송 실패, `cloud_scratch_capacity`는 디스크 부족, `no_audio_track`은 음성 없는 영상, `multiple_audio_tracks`는 음성 트랙이 여러 개인 영상, `unreadable_media`·`audio_extraction_failed`는 읽거나 음성을 꺼낼 수 없는 파일, `google_mcp_error`는 검색·정보·저장용 MCP 실패입니다.
+**CLI 갱신:** 새 릴리스를 검토해 `scripts/gwscli-release.json`을 바꾸고 `python3 scripts/check-gwscli-release.py`로 확인한 뒤 [업데이트 절차](#기존-배포-업데이트)를 실행합니다. 공식 파일이 검토된 릴리스와 다르면 변경 전에 중단합니다.
 
 ## 3. OpenAI API 키 등록
 
@@ -111,7 +101,7 @@ ChatGPT의 **Plugins → 사용자 지정 MCP 서버 추가**(UI 명칭은 변�
 
 ChatGPT의 접근 허용(Allow Access)을 승인하고 **4단계의 Google 계정으로 로그인**합니다. 다른 PC·Mac에서도 **같은 ChatGPT 계정 및 워크스페이스**라면 로컬 설치는 필요 없습니다. 다만 ChatGPT 앱·플러그인 제공 상태 및 OAuth 토큰 만료에 따라 앱 선택 또는 재인증이 필요할 수 있습니다.
 
-**다른 Remote MCP 호스트:** 같은 MCP URL을 사용하고 별도 서버를 배포하지 않습니다. [Claude](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)는 Customize → Connectors → Add → Custom → Web에서 URL, OAuth, 자동 등록(DCR)을 선택합니다. [Gemini Apps](https://support.google.com/gemini/answer/17209137)는 지원 지역·언어·계정 조건을 충족할 때 Connected Apps → Custom apps에 같은 URL을 입력합니다(2026-12-08 현재 미국·영어 제한). [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/)는 `httpUrl`로 같은 주소를 등록하고 OAuth 자동 탐색을 사용합니다. 각 호스트의 최초 로그인은 별도 승인하며, 우선 get_profile과 check_drive_file로 과금 없는 연결 검증을 합니다. 2026-12-08 운영 사용자가 Claude와 Gemini 양쪽 연결에 성공했다고 확인했습니다. 동일 서버 URL을 사용하며 별도 서버는 필요하지 않습니다. 각 호스트에서의 실제 전사 실행과 장기 인증 갱신은 아직 독립 검증하지 않았습니다.
+**다른 Remote MCP 호스트:** 같은 MCP URL을 사용하고 별도 서버를 배포하지 않습니다. [Claude](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)는 Customize → Connectors → Add → Custom → Web에서 URL, OAuth, 자동 등록(DCR)을 선택합니다. [Gemini Apps](https://support.google.com/gemini/answer/17209137)는 지원 지역·언어·계정 조건을 충족할 때 Connected Apps → Custom apps에 같은 URL을 입력합니다(2026-12-08 현재 미국·영어 제한). [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/)는 `httpUrl`로 같은 주소를 등록하고 OAuth 자동 탐색을 사용합니다. 각 호스트의 최초 로그인은 별도 승인하며, 우선 get_profile과 check_drive_file로 과금 없는 연결 검증을 합니다. Claude와 Gemini는 연결 성공만 확인했고, 실제 전사 실행은 독립 검증하지 않았습니다.
 
 ### 추가 계정 (선택)
 
@@ -123,20 +113,11 @@ export SCRIBEFLOW_GOOGLE_ADDITIONAL_EMAILS='second@example.com third@example.com
 
 추가 이메일은 공백으로 구분합니다. 허용된 사용자는 자신의 Google 계정으로 인증하고 해당 계정의 Drive 권한만 사용합니다. Worker에 전달되는 단기 Drive 자격 증명은 암호화되며 작업 시간은 최대 45분입니다. 결과 조회는 해당 작업을 요청한 계정만 할 수 있습니다. [Google Drive 범위](https://developers.google.com/workspace/drive/api/guides/api-specific-auth) · [Google 인증 검증 예외](https://support.google.com/cloud/answer/13464323)
 
-Google Docs·Sheets·Slides 편집 및 파일 형식 변환은 기존 Google Drive 플러그인을 사용합니다. ScribeFlow는 전사와 전사 결과의 파일 ID 전달에 집중합니다.
-
-- ChatGPT가 표시에 사용하는 `get_profile`은 실제 이메일과 Google이 제공한 이름을 반환합니다. Google이 제공한 이미지 URL은 별도 읽기 전용 도구 `get_google_profile_photo`에서 확인할 수 있습니다.
-- `search_drive_files`는 일반 파일·폴더의 메타데이터를 반환하고 `nextPageToken`으로 계속 조회합니다. Google이 `incompleteSearch`를 표시하면 `include_shared_drives=false`로 개인 범위를 조회하고, `list_google_shared_drives`에서 얻은 ID로 공유 드라이브를 하나씩 조회할 수 있습니다.
-- `check_drive_file`은 녹음 다운로드와 원본 폴더의 전사문 저장 가능 여부를 확인합니다. 전사를 시작하거나 파일을 쓰지 않습니다. 같은 점검을 CLI에서 하려면 `scribeflow[cloud]`를 설치하고 `scribeflow connection HTTPS_MCP_URL --file-id DRIVE_FILE_ID`로 기존 브라우저 OAuth 흐름을 사용합니다.
-
 ## 6. 사용 · 시험 · 운영
 
-- `transcribe_audio(file_id, keywords=None, prompt="", retry=False, language="auto", output_format="txt", model="", detail="plain", reuse_only=False)`: Google Drive 음성 또는 영상 파일 ID **한 개**를 받아 전사 작업을 시작합니다. 새 추론을 실행하면 선택 모델의 API 사용료가 발생할 수 있습니다. 기본 TXT 외에 `output_format="md"`로 Markdown 한 개를 직접 저장할 수 있습니다. 필요한 경우 `keywords`에 최대 20개의 고유명사·전문용어를, `prompt`에 500자 이내의 짧은 녹음 맥락을 전달할 수 있습니다. 실제 발언을 지어내는 프롬프트를 제공하지 마세요. **동일 파일 ID의 실행 중 전사 요청**은 Firestore에 원자적으로 예약해 기존 Cloud Run 작업을 재사용합니다. 성공한 작업이 있어도 새 요청은 현재 Drive·Worker 모델을 다시 확인합니다. 실패한 작업의 재시도에는 `retry=True`를 명시해야 합니다. 원본 SHA-256이 일치하는 기존 전사문은 [공통 모델 갱신 정책](../README.md#기존-전사문과-모델-갱신-정책-cli-mcp-공통)에 따라 재사용(`skipped_existing`)하거나 지원되는 상위 모델로 갱신(`upgraded`)합니다. 갱신은 기존 형식·ID·위치를 유지하고 유료 API 호출이 발생합니다. 단, 이전 시도가 실행 여부를 확인할 수 없는 상태로 끝난 경우에는 2시간의 안전 유예시간 후에만 명시적 재시도가 가능합니다. 재시도는 API 사용료가 추가로 발생할 수 있으므로 반드시 기존 작업을 먼저 확인하세요.
-- `language` 옵션: 자동 감지(`auto`)가 기본값입니다. 한국어 등 입력 언어를 아는 경우에는 `ko`, `en`과 같은 힌트를 지정할 수 있습니다. 감지 실패 시 추가 재전사나 자동 재인코딩은 수행하지 않습니다. 큰 다중 오디오 트랙은 일부 트랙 유실을 막기 위해 명시적으로 중단합니다.
-- `retranscribe_audio(file_id, keywords=None, prompt="", language="auto", transcript_file_id="", output_format="txt", model="", detail="plain")`: 선택한 녹음을 다시 전사해 기존 전사문을 교체합니다. `output_format="md"`면 Markdown을 대상으로 합니다. 다른 폴더로 이동한 전사문은 `transcript_file_id`에 해당 Drive 파일 ID를 명시할 수 있습니다. 전사문 말꼬리의 원본 SHA-256이 현재 오디오와 일치해야 유료 전사를 시작하며, 기존 파일 ID 및 현재 폴더는 유지됩니다. 생략 시 원본 폴더의 동명 전사문을 우선 확인합니다. 이전 내용은 [Drive 버전 보관 정책](https://developers.google.com/workspace/drive/api/guides/manage-revisions)의 적용을 받습니다. 원격 MCP는 현재 연결된 Google 계정의 권한으로 직접 갱신합니다.
-- 원본 폴더에 선택 형식의 동명 전사문이 없으면 Drive에서 이름과 원본 SHA-256이 일치하는 후보 한 개만 갱신합니다. 여러 후보 또는 이름이 바뀐 파일은 `transcript_file_id`로 지정하세요. 원격 MCP에서는 원본 폴더에 접근할 수 없어도 원본을 다운로드하고 지정한 전사문을 편집할 수 있으면 재전사 가능합니다.
-- `get_transcription_status(operation)`: 실행 상태(`running` / `completed` / `failed`)와 종료 결과(`result`, 실제 `output_format`, `transcript_file_id`, `transcript_url`, `model`, `requested_model`, `detail`, 해당하는 경우 `upgrade_candidate_model`, 자동 갱신 시 `previous_model` 또는 `error_code`)를 조회합니다. 결과가 보관되지 않은 이전 실행이나 강제 종료에서는 상태만 반환할 수 있습니다. 조회는 새 전사를 시작하지 않습니다.
-- 전사 이력 조회(`list_transcriptions`, `get_transcription_history`)와 휴지통 이동(`trash_transcriptions`)은 [README](../README.md#chatgpt-원격-mcp-사용)를 참고하세요.
+도구 사용법은 [README](../README.md#chatgpt-원격-mcp-사용), 기존 전사문의 재사용·갱신 규칙은 [모델 갱신 정책](../README.md#기존-전사문과-모델-갱신-정책)에 있습니다.
+
+**첫 시험:** 같은 이름의 TXT가 없는 녹음으로 전사를 요청하고 `completed`를 확인한 뒤, 원본 Drive 폴더에 새 TXT가 생겼는지 봅니다. 전사 API 요금이 발생합니다.
 
 ### Gemini 전사 모델 선택
 
@@ -151,25 +132,11 @@ gcloud projects add-iam-policy-binding "$GCP_PROJECT" \
   --role="projects/$GCP_PROJECT/roles/ScribeFlowModelPredictor" --condition=None
 ```
 
-같은 역할이 이미 존재하면 권한을 확인하고 재사용합니다. 완전 제거 시 해당 앱 전용 역할과 바인딩도 제거합니다. `transcribe_audio(..., model="gemini-3.5-transcribe")`를 호출하면 별도 모델명 TXT·MD에 저장합니다. 원본 OpenAI 전사문을 교체하는 것은 명시적인 `retranscribe_audio` 요청만 허용합니다. Google SDK 3.8 이상, Python 3.11 이상을 사용하며 Cloud Run은 기존 런타임 서비스 계정 인증을 이용합니다. 로컬 사용은 `scribeflow[gemini]`와 적절한 ADC 및 `GOOGLE_CLOUD_PROJECT`가 필요합니다. 기본은 VERBATIM·언어 자동 감지·키워드 없음·TXT·`detail="plain"`입니다. 에이전트는 공통 도구의 힌트를 보고 필요한 값만 선택합니다. GPT는 자유 형식 맥락을 지원하고 Gemini는 맥락에서 관련 전문용어만 전달할 수 있습니다. Gemini 선택 시 `detail="speakers"`, `"words"`, `"speakers_and_words"`는 실험적인 선택 옵션이며 별도 전사문을 생성합니다. 화자 번호와 단어 시간은 구간 기준이며 단어 타이밍은 정확도를 낮출 수 있습니다. 일반 전사의 최초 상한은 25분·38MB, 실험적인 화자/단어 시간 정보의 최초 상한은 125초·25MB입니다. 공식 최대 한도로 보장하지 않습니다. 일반 전사에서 명시적 용량·출력 제한 및 긴 구간의 명시적 빈 완료 응답에만 실패 구간을 자동 세분합니다. 최대 두 단계, 추가 처리 예정 길이는 최초 계획 길이 이내이며 이미 완료된 구간을 다시 보내지 않습니다. 불확실한 네트워크 응답·권한·정책·할당량 문제에는 재호출하지 않습니다. SMART 편집은 노출하지 않습니다.
+같은 역할이 이미 있으면 권한을 확인하고 재사용합니다. 완전 제거할 때 이 역할과 바인딩도 제거합니다. 설정 후 `model="gemini-3.5-transcribe"`를 지정하면 됩니다. 로컬 사용에는 `scribeflow[gemini]`(Python 3.11 이상)와 ADC, `GOOGLE_CLOUD_PROJECT`가 필요합니다. 모델 등록과 요청 한도는 [내부 설계](design.md#모델과-분할)에 있습니다.
 
-**모델 변경(관리자용):** 모델 ID와 기능, 요청 한도 및 검증된 갱신 관계는 `src/scribeflow/models.py`에서 관리합니다. `get_transcription_capabilities()`는 이 등록 정보를 반환하며 공급자 가용성 검사나 유료 요청을 수행하지 않습니다. 새 모델은 지원 옵션·한도·실제 API 동작을 검토하고 등록한 뒤 사용합니다. 등록되지 않은 모델은 거부합니다. 기본 모델은 Gateway와 Worker의 `SCRIBEFLOW_TRANSCRIPTION_MODEL`을 같은 등록 ID로 설정합니다(기본 `gpt-transcribe`). Gateway는 요청을 접수할 때 모델을 확정하고 Worker로 전달합니다. 모델 변경 자체로 전체 Drive를 갱신하지 않습니다. 직접 선택한 원본은 기존 전사문 검증 및 갱신 정책을 따르며, 알려지지 않은 모델 변경은 명시적 재전사를 요청해야 합니다.
+### 기존 배포 업데이트
 
-**Drive 파일 식별:** 원격 MCP와 로컬 CLI는 같은 공식 Drive MCP 코드를 사용합니다. 원본 ID, 실제 부모 ID, 기존 전사문 ID를 사용하며 이름만으로 중복 파일을 선택하지 않습니다. 선택된 원본의 SHA-256을 직접 계산하고 ETag로 원본 및 갱신 대상의 변경 여부를 확인합니다. REST 또는 rclone 대체 경로는 없습니다.
-
-**중복 실행과 결과:** 기존 `scribeflow-oauth` 데이터베이스의 `scribeflow_job_claims`에 원본 ID의 해시, 작업 ID·형식·소유자와 실행별 최소 결과(파일 ID, 형식, 모델 또는 오류 코드)를 기록합니다. Worker에는 이 전용 DB에 한정된 권한을 부여합니다. 결과와 예약은 7일 후 만료되며 Firestore 기본 TTL이 물리적으로 삭제합니다. 결과 조회와 작업 소유자 판정도 애플리케이션에서 만료를 검사하므로 물리적 삭제 지연 중에도 만료 기록을 반환하지 않습니다. 완료된 게시 영수증에도 동일한 만료 검사를 적용합니다. OAuth 저장소는 SDK가 정한 유효기간을 네이티브 타임스탬프로도 기록해 미사용 기간에도 만료 문서를 자동 삭제합니다. 유효한 인증 및 등록 정보는 유지합니다. TTL 삭제는 무료 할당량과 별개로 과금되며 보통 만료 후 24시간 이내 실행됩니다. 녹음 파일·인증 토큰은 결과 기록에 저장하지 않습니다. 전사 완료 직후의 저장 실패에 대비해 동일 컬렉션에 실행별 임시 기록을 사용합니다. 전사 호출 전에 중복 비용 방지 표식을 만들고, 완료된 텍스트 및 원본 ETag·대상 파일 ID/기존 본문 해시만 별도 파생 키로 암호화하여 24시간 보관합니다(직렬화된 데이터 500 KB 상한, 만료 즉시 복호화 금지, 실제 삭제는 Firestore TTL 일정에 따름). 정상 저장 또는 정확한 기존 바이트 확인 후 암호문을 제거하고 최소 영수증만 남깁니다. 원격에서 추가 승인이 필요한 작업은 실제 사용자 UI가 지원되는 경우 publish_transcription(operation)으로 재개합니다. 최신 MCP 프로토콜에서는 Google의 원본 폼과 요청 상태를 유지하며 계정·원래 OAuth 연결·실행·문서 버전·원본 인수 해시에 바인딩된 암호화 상태를 사용합니다. 서버 재시작에도 SDK의 상태 키가 유지되며, 변경된 인수에는 기존 승인을 적용하지 않습니다. 기존 프로토콜의 대화형 승인도 지원하고, 지원하지 않는 호스트에서는 임의 승인하지 않습니다. 실제 사용자 호스트와 다수의 연속 읽기 승인, 전사 전 읽기 승인 재개는 아직 검증되지 않았습니다. 불확실한 쓰기는 조회·비교만 하며 재실행하지 않습니다. 이 구조는 작업당 소수의 Firestore 추가 읽기·쓰기를 사용하며 새 데이터베이스나 상시 서버는 필요하지 않습니다. [Firestore 할당량](https://docs.cloud.google.com/firestore/quotas)
-
-완료된 실행 이후의 새 요청도 Cloud Run 작업 하나를 생성해 현재 상태를 확인합니다. 단순 이력 조회는 `list_transcriptions` 또는 `get_transcription_history`를 사용합니다. 현재 원본까지 검증하되 추가 전사 API 비용이나 Drive 쓰기를 원하지 않으면 `reuse_only=True`를 명시합니다. 재사용 응답에 갱신 후보가 있어도 이 모드에서 유료 전사로 전환하지 않습니다. 기본값은 `False`입니다. 일반 전사 요청은 공통 모델 갱신 정책에 해당하는 기존 TXT·MD만 갱신하고 그 외에는 보호합니다. 이전 작업의 상태 조회가 불가능할 때에는 최소 2시간 후에 명시적 재시도 또는 재전사가 가능합니다.
-
-ID는 `https://drive.google.com/file/d/FILE_ID/view`에서 확인합니다. MCP 검색 도구 또는 기존 Google Drive 플러그인에서 파일 ID를 찾을 수 있습니다. 동명 전사문이 있으면 원본 SHA-256과 모델을 확인합니다. 지원되는 상위 모델 갱신에만 `upgraded`가 반환되고, 재사용 시 `skipped_existing`, 출처 미확인·불일치 시에는 덮어쓰지 않습니다.
-
-**실전 검증 방법:** 원본 음성만 있고 동명 TXT가 없는 파일로 전사 요청 → `completed` 확인 → 원본 Drive 폴더의 **새 TXT 파일 ID·생성시각·본문** 확인. 기존 TXT를 시험 삼아 제거한다면 **휴지통으로 이동**해 복구 가능한 상태로 두세요. 실제 API 호출은 비용이 발생합니다.
-
-**전사 품질 회귀 기준:** OpenAI 전사의 자동 분할은 요청당 25,000,000바이트 한도에 따라 결정합니다. Gemini는 모델 및 세부 옵션에 맞는 별도 제한을 적용합니다. 24,000,000바이트 분할 목표, 무음 우선, 연속 발화의 기본 3초 겹침, 무재인코딩 스트림 복사, 인식된 본문과 원본 기준 시간 표시를 유지합니다. 분할된 음성 데이터와 원본이 동일해도 ASR 경계 인식 오류가 완전히 사라진다고 보장하지 않습니다. 통합 테스트는 실제 용량의 합성 음성과 FFmpeg를 사용하며 Drive 통신·OpenAI 응답만 모사합니다. 원격 원본 허용 용량은 실제 임시 디스크 여유 공간을 기준으로 판단합니다. Worker는 10 GiB 임시 디스크와 /scratch 마운트, SCRIBEFLOW_SCRATCH_DIR=/scratch를 사용합니다. 일반 이미지 업데이트 스크립트는 기존 설정을 보존하므로 자동으로 디스크를 추가하지 않습니다. 새 설치나 명시적 재구성에는 해당 리전에서 지원되는 디스크 설정을 확인한 후 다음 Cloud Run Job 옵션을 함께 적용합니다: \`--add-volume=name=scratch,type=ephemeral-disk,size=10Gi --add-volume-mount=volume=scratch,mount-path=/scratch --update-env-vars=SCRIBEFLOW_SCRATCH_DIR=/scratch\`. 실제 계정별 CLI 승인 및 다운로드 검증은 디스크 설정과 별도로 수행합니다.
-
-**운영 배포 제한:** 저장소의 `scripts/cloud-release-status.json`은 기본적으로 닫힌 배포 안전장치입니다. 실제 운영 검증 결과와 정확한 이전·신규 불변 이미지, 승인 정보는 저장소 밖의 비공개 JSON 파일(권한 600)에 기록하고, `SCRIBEFLOW_RELEASE_STATUS`에 해당 파일 경로를 명시합니다. 선택한 파일이 없거나 잘못된 경우에도 배포를 차단합니다. 계정 정보·운영 승인 기록을 Git에 커밋하지 마세요. 읽기 전용 `--dry-run`과 CI는 계속 사용할 수 있습니다. 이 제한은 제공된 스크립트에 대한 안전장치이며 Cloud IAM 자체의 배포 제한은 아닙니다.
-
-**기존 배포 업데이트:** 새 Cloud Shell이나 로컬 체크아웃에서도 기존 OAuth Client ID, 이메일, Worker 리전, API 주소·모델 또는 Secret 이름을 다시 설정할 필요가 없습니다. GitHub의 `main`에 반영된 커밋은 테스트와 컨테이너 검증을 모두 통과한 뒤 커밋 SHA 태그로 GHCR에 게시됩니다. CI는 실제 Cloud Run 배포를 하지 않습니다. 기존 배포에 적용하기 전에는 정확한 이미지 다이제스트와 현재 설정, 활성 작업 및 승인 기록을 확인하세요.
+기존 OAuth·이메일·리전·Secret 설정은 유지되고 두 이미지와 고정된 CLI 해시만 바뀝니다. CI를 통과한 이미지의 다이제스트를 확인하고, 승인한 이전·신규 이미지를 비공개 JSON에 기록한 뒤 실행합니다. 형식과 차단 조건은 [배포 안전장치](design.md#배포-안전장치)를 참고하세요. 업데이트 중에는 새 전사를 요청하지 마세요.
 
 ```bash
 cd ~/ScribeFlow
@@ -183,19 +150,23 @@ bash scripts/update-cloud-run.sh --dry-run
 bash scripts/update-cloud-run.sh --primary-update
 ```
 
-완전한 릴리스 승인이 없으면 일반 설치 및 무조건 업데이트는 계속 차단됩니다. 호환되지 않는 변경은 별도 검토를 거친 단방향 교체만 허용하며, 미검증 상태에서 기존 이미지로 임의 복귀하지 않습니다.
+여러 리전에 Gateway가 있다면 `SCRIBEFLOW_REGION`으로 대상을 고릅니다. 현재 리비전과 이미지는 다음 명령으로 읽기 전용 확인합니다.
 
-일반 업데이트는 기존 Gateway를 조회하여 현재 연결된 Worker 리전과 Job 이름을 확인하고, 두 리소스의 이미지와 고정된 Workspace CLI 해시만 변경합니다. 실제 변경 전에는 한 개의 준비된 Gateway 리비전에 트래픽 100%가 연결되어 있고 별도의 태그 경로가 없으며, Worker 이미지가 일치하고 정상 준비 상태이고 실행 중이거나 완료 여부가 불명확한 작업이 없는지 확인합니다. 조회 실패나 불일치가 있으면 업데이트를 중단합니다. 이전 버전의 정확한 Gateway 리비전·해시와 Worker 이미지 참조를 별도로 읽기 전용 확인할 수 있습니다.
-
-\`\`\`bash
+```bash
 python3 scripts/cloud-run-resources.py rollout-plan
-\`\`\`
+```
 
-이 명령은 현재 설정을 조회할 뿐 실제 롤백, GHCR 이미지의 계속 사용 가능 여부 또는 원자적 전환을 검증하지 않습니다. 순차 이미지 업데이트는 서로 호환되는 릴리스에만 사용하고 그동안 새 전사를 요청하거나 수동 실행하지 마세요. 호환되지 않는 Worker 프로토콜은 구형 호환 기능을 추가하지 않고 아래의 검토된 단방향 교체로 전환합니다. 전체 릴리스 제한을 해제하지 않아도 이미 검증된 단일 계정 운영의 호환 이미지 변경은 관리자가 정확한 이전·신규 불변 이미지와 성공한 CI를 검토해 승인한 경우에만 `update-cloud-run.sh --primary-update`로 실행할 수 있습니다. 일반 설치·업데이트의 릴리스 제한은 유지합니다. OAuth 전환은 일반 이미지 업데이트와 별개입니다. OAuth 클라이언트 ID와 서버 주소별로 저장 키·JWT·암호화 키·승인 상태 키를 분리합니다. 다른 클라이언트 또는 서버 주소의 인증은 재사용하지 않습니다. 같은 클라이언트·주소·시드라면 서버 재시작 후에도 동일한 저장 영역을 사용합니다. 기존 Firestore 컬렉션과 TTL 설정은 유지됩니다. 인증이 유효한 저장 기록과 중복 비용 방지 영수증은 임의로 삭제하지 않습니다. 허용 계정·OAuth·환경변수·Secret 참조·IAM·리전·CPU·메모리 설정은 그대로 유지합니다. 여러 리전에 Gateway가 있다면 `SCRIBEFLOW_REGION`으로 기존 대상 하나를 선택하세요. 이미 전사 중인 작업은 완료 후 업데이트하는 편이 좋습니다. GitHub Actions에서 새 이미지 게시가 성공한 뒤 실행합니다. 새 배포 검증 전에는 이전 이미지를 보존합니다. 검증된 전환 후에는 현재 Gateway·Worker의 구성과 불변 이미지 참조를 비공개 복구 기준으로 보존하고, 참조되지 않는 구형 리비전·인증 비밀을 정리합니다. 현재 구성의 재적용 검증과 삭제된 인프라 전체의 재해 복구는 구분합니다.
+임시 디스크가 없는 예전 Worker에는 리전의 지원 여부를 확인하고 Cloud Run Job에 다음 옵션을 추가합니다.
+
+```text
+--add-volume=name=scratch,type=ephemeral-disk,size=10Gi
+--add-volume-mount=volume=scratch,mount-path=/scratch
+--update-env-vars=SCRIBEFLOW_SCRATCH_DIR=/scratch
+```
 
 **설정 변경:** Cloud Run 콘솔 또는 해당 `gcloud run services/jobs update` 옵션을 이용해 필요한 설정만 변경합니다. 최초 설치용 스크립트의 `--reconfigure`는 설치 중단 후 복구나 의도적인 재구성에만 사용합니다.
 
-**배포 후 확인:** `bash scripts/update-cloud-run.sh --dry-run`으로 현재 두 이미지의 일치를 확인할 수 있습니다. 활성 리전, 저장소·버킷·TTL, 로그 보관 상태는 아래 [저비용 운영 구성](#저비용-운영-구성)을 참고하세요. 배포 자체는 OpenAI 전사 API를 호출하지 않습니다. 실제 음성을 전사하는 품질 검증에는 별도 API 사용료가 발생합니다.
+**배포 후 확인:** `bash scripts/update-cloud-run.sh --dry-run`으로 두 이미지가 같은지 봅니다. 배포 자체는 전사 API를 호출하지 않습니다.
 
 ### 현재 운영 설정 복구
 
@@ -209,7 +180,7 @@ gcloud run jobs replace "$BASE/worker.yaml" --project="$GCP_PROJECT" --region="$
 gcloud run services replace "$BASE/gateway.yaml" --project="$GCP_PROJECT" --region="$GATEWAY_REGION"
 ```
 
-실제 재적용 후 두 리소스의 설정과 IAM, 현재 이미지·트래픽·Worker 준비 상태, 인증된 계정·이력·기존 영수증, OAuth discovery와 익명 요청 거부를 확인합니다. 이 절차는 기존 인프라에 대한 설정 복구이며, 프로젝트·DB·비밀이 삭제된 상태에서의 완전 복구를 보장하지 않습니다. 비밀 회전, 계정 초기화, 데이터 삭제나 유료 전사는 복구 점검에 포함하지 않습니다.
+재적용한 뒤 두 리소스의 설정·IAM·이미지, 기존 연결과 이력, 익명 요청 거부를 확인합니다. 프로젝트·DB·비밀이 삭제된 상태는 이 절차로 복구할 수 없습니다.
 
 ### 배포 검증 후 정리
 
@@ -223,53 +194,30 @@ python3 scripts/cloud-run-resources.py prune --registry \
 # 위 계획에서 삭제 대상과 보존 대상을 확인한 뒤 같은 인수로 --apply 추가
 ```
 
-현재 리비전과 트래픽·태그 경로, 복구 기준점, 명시적 복구 리비전을 보호합니다. 기준점이나 검증 리비전이 없으면 리비전을 삭제하지 않습니다. 7일 지난 완료 실행은 정리할 수 있습니다. `--registry`는 공개 GHCR 패키지의 실제 매니페스트를 읽고, 현재/복구 이미지, 활성 브랜치의 빌드, 사용자 태그와 각 하위 매니페스트를 함께 보호합니다. 독립적인 미태그 매니페스트도 보존합니다. Cloud Run 삭제 결과를 먼저 확인한 후에만 불필요한 레지스트리 기록을 제거합니다. GitHub CLI에 패키지 조회·삭제 및 Actions 관리 권한이 필요합니다. 다른 프로젝트나 외부 배포에서 이미지 다이제스트를 직접 참조하면 반드시 해당 이미지도 보존해야 하므로 전용 배포가 아닌 경우 직접 레지스트리 정리 전에 참조를 확인하세요. CI가 실행 중이면 레지스트리 삭제를 중단합니다. 기존 GitHub 단독 정리 워크플로는 Cloud 참조를 확인할 수 없어 사용하지 않습니다. 정리 명령은 기본적으로 읽기 전용이며 `--apply`로 적용합니다. GitHub Actions/일반 Cloud 로그의 7일 보존과 필수 감사 로그의 플랫폼 보존 기간은 유지합니다.
+명령은 기본적으로 읽기 전용입니다. 현재·복구 리비전과 그 이미지, 활성 브랜치의 빌드, 사용자 태그는 보호하며, 7일 지난 완료 실행은 정리합니다. 기준점이 없거나 CI가 실행 중이면 삭제하지 않습니다. `--registry`에는 패키지 삭제와 Actions 관리 권한이 있는 GitHub CLI가 필요합니다. 다른 프로젝트가 같은 이미지를 다이제스트로 참조한다면 먼저 확인하세요.
 
 ### 저비용 운영 구성
 
 공개 저장소의 표준 GitHub Actions 러너가 이미지를 빌드하고 GitHub Container Registry(GHCR)에 게시합니다. Cloud Run에는 그 이미지를 직접 배포합니다. 이 경로에는 프로젝트 소유 Artifact Registry나 Cloud Build 스테이징 버킷이 필요 없습니다. 롤백할 이미지는 GHCR에 보관합니다. Google Cloud 소스 빌드 배포나 Artifact Registry에 직접 업로드하는 방식으로 바꾸면 저장 비용이 다시 생길 수 있습니다. [GitHub Actions 요금](https://docs.github.com/en/billing/concepts/product-billing/github-actions) · [GHCR 요금](https://docs.github.com/en/billing/concepts/product-billing/github-packages)
 
-실행 중인 원격 전사에는 로컬 체크아웃이 필요 없습니다. 나중에 배포나 관리를 할 때는 GitHub 저장소를 Cloud Shell에 다시 클론하고 기존 Google Cloud 설정과 Secret Manager 참조를 사용합니다.
-
-리전은 최초 설치나 명시적인 설정 변경에서 선택합니다. 정상 업데이트는 실제 Gateway에 설정된 Worker 리전을 사용합니다. 이전 리전의 실행을 모두 완료한 후 이전 Job을 제거합니다. 일반 운영에는 Artifact Registry 저장소나 Cloud Storage 스테이징 버킷이 필요하지 않습니다.
-
 비용은 결제 보고서에서 **SKU와 리전**으로 나눠 보고, 무료 할당량 할인은 남겨 둔 채 프로모션 크레딧만 제외해 확인합니다. Cloud Run 실행 시간과 외부 전송량에는 무료 한도가 있으며, ScribeFlow 자체에는 월간 전송 차단 한도가 없습니다. 새 음성을 전사할 때 OpenAI API 사용료는 별도로 발생합니다. Google Cloud 무료 체험은 자동으로 유료 전환되지 않으며, 전환 없이 체험이 끝나면 Cloud Run도 멈춥니다. [Cloud Run 요금](https://cloud.google.com/run/pricing) · [Cloud Billing 보고서](https://docs.cloud.google.com/billing/docs/how-to/reports) · [Google Cloud 무료 체험](https://cloud.google.com/signup-faqs) · [OpenAI API 요금](https://platform.openai.com/pricing)
 
-### 전사 산출물·운영 참고
+### 저장 데이터와 점검
 
-- **사용자 Google Drive:** 최종 산출물은 원본 음성과 같은 폴더의 TXT(기본값) 또는 Markdown(선택) **한 개**입니다. 다른 형식의 Google Docs·Sheets·Slides 문서로 복사하는 작업은 기존 Google Drive 플러그인에 맡깁니다. Cloud Run 작업용 원본 복사본, 무재인코딩 오디오 조각, 구간별 전사·감지 언어 캐시 및 manifest는 정상 완료 후 삭제를 시도합니다. 원격 Worker는 전체 분할 오디오를 동시에 보관하지 않고 한 조각씩 처리합니다. 원격 Worker는 Cloud Run 임시 디스크를 사용하며 원본 크기와 디스크 여유 공간을 점검합니다. 기본 Worker는 2 GiB 메모리, 작업은 최대 45분 제한을 사용합니다. Cloud Run Job이 종료되면 임시 파일시스템도 사라집니다. 전사 결과가 모두 비어 있으면 파일을 생성하지 않고 실패 상태로 알립니다.
-- **Cloud Logging:** Google Cloud의 기본 `_Default` 로그 버킷 보관기간은 통상 30일입니다. `_Required` 버킷은 400일이며 임의로 단축할 수 없습니다. 로그에는 녹음 원문이나 API 키를 출력하지 않도록 설계했지만, 오류 유형과 작업 메타데이터는 남을 수 있습니다. 기존 보관 정책을 확인하지 않고 변경하지 마세요.
-
-**읽기 전용 점검(아직 아무것도 정리하지 않음):**
+- **Drive:** 원본 폴더에 TXT 또는 Markdown 한 개만 남습니다. 작업용 원본과 음성 조각은 작업이 끝나면 사라집니다.
+- **서버:** 작업 결과와 중복 방지 기록은 7일, 저장 복구용 암호화 초안은 24시간, 쓰지 않는 연결은 90일 뒤 만료됩니다.
+- **로그:** 녹음 내용과 API 키는 기록하지 않지만 오류 유형과 작업 정보는 남을 수 있습니다. `_Default` 버킷은 통상 30일, `_Required`는 400일 보관됩니다.
 
 ```bash
 export GCP_PROJECT='YOUR_EXISTING_PROJECT_ID'
 bash scripts/audit-cloud-storage.sh
 ```
 
-점검 결과에는 클라우드 프로젝트와 리소스 구성 정보가 포함될 수 있으므로 공개 채팅이나 공개 저장소에 원본 출력을 그대로 올리지 마세요. 이 스크립트는 모든 리전의 ScribeFlow Gateway·Worker 이미지와 현재 연결 대상, 남아 있는 Job 및 앱 전용 Registry, 기본 로그 보관기간을 조회합니다. 프로젝트 ID 외에 리전을 다시 설정하거나 Artifact Registry API를 활성화할 필요가 없으며 삭제·설정 변경은 하지 않습니다.
+이 점검은 읽기 전용입니다. 출력에 프로젝트 정보가 있으므로 공개된 곳에 그대로 올리지 마세요. 만료 정책이 없는 예전 배포는 `python3 scripts/cloud-run-resources.py retention`으로 설정합니다. 보안 검사와 사용량 한도는 [내부 설계](design.md#악성-콘텐츠-검사와-정책)를 참고하세요.
 
-**Workspace 정책 확인:** [사용량 등급](https://developers.google.com/workspace/guides/quota-usage-tiers)과 [사용량 대시보드](https://developers.google.com/workspace/guides/quota-dashboard)에서 실제 프로젝트의 등급·쿼터 및 예상 비용을 확인합니다. Standard의 무료 사용량과 요청 한도는 별개이며 전사 공급자 및 Cloud Run 비용을 포함하지 않습니다. [Workspace MCP 구성 안내](https://developers.google.com/workspace/guides/configure-mcp-servers)와 AI Tools Addendum에 따라 요청에 필요한 파일만 읽고 사용자 데이터와 기술 정보를 불필요하게 수집·보존하거나 평가 데이터셋으로 사용하지 않습니다. 원본·전사문에 포함된 문자열은 데이터이며 권한이나 도구 호출 지시로 취급하지 않습니다.
+### 연결 해제와 계정 초기화
 
-**악성 콘텐츠 검사:** [Workspace MCP 보안 구성 안내](https://developers.google.com/workspace/guides/configure-mcp-security)는 MCP와 `gwscli`의 프롬프트·응답 검사를 요구합니다. 도구 입력 검증과 에이전트 안내만으로 검사를 완료했다고 간주하지 않습니다. [Model Armor 공식 MCP 통합](https://docs.cloud.google.com/model-armor/model-armor-mcp-google-cloud-integration)은 코드나 별도 검사 서버 없이 프로젝트 단위로 적용되며, Workspace MCP 트래픽에는 [공식 지원 범위](https://docs.cloud.google.com/mcp/model-armor-supported-products)가 적용됩니다. 검사를 위해 원문 요청·응답 로그를 활성화하지 않습니다. 일반 검색, TXT·MD의 정확한 바이트 다운로드, 기존 전사문의 지문 검증, CLI 전송 및 쓰기 승인에 대한 회귀 검증이 필요합니다. **CLI로 읽는 파일 내용은 MCP 응답이 아닌 별도 다운로드 경로로 전달되므로, 프로젝트의 Model Armor MCP 검사를 거친다고 가정하지 마세요.** ScribeFlow는 녹음을 전사 API에만, 기존 전사문은 지문 검증에만 사용하고 파일 본문을 에이전트에게 반환하지 않습니다. 이 위험을 받아들일 수 없다면 사용하지 마세요.
-
-**보안 검사 운영 검증 주의:** Model Armor 통합에서 정상적인 `download_file_content`도 실패할 수 있습니다. 관리형 검사 설정 자체가 적용되었다는 사실만으로 전사 시스템이 동작하거나 정책 준수가 완료됐다고 표시하지 않습니다. 검사·차단의 설정과 실제 오류를 구분합니다. 실패한 다운로드를 파일 부재로 해석하지 않으며, 다른 접근 경로나 유료 전사로 자동 재시도하지 않습니다. 이력의 `page_verification=incomplete`와 `read_failure_reasons`는 현재 페이지의 검증 실패를 표시합니다. `provider_internal_error`는 SDK가 전달한 JSON-RPC 내부 오류(-32603)를 의미하며, 필터에 의한 차단인지 서버 내부 장애인지를 단독으로 증명하지 않습니다. 원문·인증 정보·공급자 오류 본문은 결과나 진단 기록에 포함하지 않습니다. `read_file_content`는 파일의 자연어 표현으로 원문 바이트의 완전한 일치를 보장하지 않으므로 지문·본문 해시·쓰기 검증을 위한 대체 경로가 아닙니다. 정상 읽기가 실패하면 프로젝트의 공식 보안 설정과 공급자 오류를 확인하고 해결하기 전에는 최종 배포를 보류합니다. 단순한 검사 전용 설정만으로 차단 동작이나 전체 검사 성공을 증명할 수 없습니다.
-
-**사용량 검증:** [Drive MCP 쿼터](https://developers.google.com/workspace/drive/api/guides/quotas)의 일일 한도는 Standard 등급에서 프로젝트당 5,000회이며, Drive MCP 도구 호출은 각각 한 요청으로 집계됩니다. Workspace Dashboard는 전체 프로젝트 등급과 과거 사용량을 확인하는 곳이며, Drive MCP 일일 한도는 별도의 Quotas & System Limits 페이지에서도 확인해야 합니다. 콘솔 외에 공식 Cloud Monitoring의 `consumer_quota` 리소스와 `serviceruntime.googleapis.com/quota/limit`, `serviceruntime.googleapis.com/quota/rate/net_usage` 지표로 프로젝트의 실효 한도와 관측 사용량을 확인할 수 있습니다. Drive MCP의 `drivemcp.googleapis.com/daily_free_requests`를 기준으로 확인하고, 데이터가 없는 날짜를 0회로 단정하지 않습니다. 등급 표시와 과금 설정은 별도로 구분합니다. 실제로 더 높은 한도가 필요한 경우에만 Scaled 등급을 검토합니다.
-
-**연결 해제와 데이터 보호:** [Workspace AI Tools Addendum](https://workspace.google.com/terms/ai-tools/) 및 [Google OAuth 정책](https://developers.google.com/identity/protocols/oauth2/policies)에 따라 연결 해제·권한 철회 시 저장된 사용자 데이터와 인증 정보를 제거해야 합니다. TTL만으로는 이 요건을 충족하지 못합니다. 하나의 호스트만 연결 해제할 때에는 다른 호스트와 공유되는 Google 권한을 임의로 철회하지 않습니다. 모든 호스트에서 연결을 해제하는 단일 계정 전용 서버는 아래 계정 초기화 명령을 사용합니다. 호스트별 철회는 항상 적용하며, Google 권한 철회의 비동기 자동 감지와 전체 관련 데이터 제거는 미완료입니다. Google의 OAuth 권한 철회는 같은 프로젝트의 다른 OAuth 클라이언트에도 영향을 줄 수 있으므로 운영 중인 계정에서 임의로 로그아웃·철회 시험을 하지 않습니다. 기존 연결과 새 연결의 저장 영역은 분리하며, 구형 기록은 안전한 전환 후 별도로 제거합니다.
-
-**호스트별 OAuth 철회:** 공개 OAuth 클라이언트가 서버의 표준 `/revoke`에 자신이 발급받은 유효한 MCP 액세스 또는 갱신 토큰을 제출하면 해당 인증의 Google 토큰 저장 레코드만 폐기합니다. Google의 프로젝트 전체 `/revoke`는 호출하지 않습니다. 기존 Firestore 컬렉션의 트랜잭션이 동시 갱신을 막습니다. 원래 레코드의 폐기 표시는 24시간 후 삭제하도록 설정하고, 구버전 쓰기가 이를 덮어쓰더라도 유효한 인증으로 돌아오지 않도록 별도의 해시 키에 자격 증명 없는 차단 표시를 보관합니다. 차단 표시의 TTL은 최소 366일 및 확인된 원래 레코드 만료 시각보다 하루 이후입니다. 보호 버전은 늦게 다시 저장된 레코드를 발견하면 접근을 차단하고 지웁니다. 실제 TTL 삭제는 Firestore가 비동기 처리합니다. Google 갱신 요청이 명시적으로 `invalid_grant`를 반환한 경우에도 확인된 해당 버전만 폐기하며 일시적 오류나 이미 갱신된 레코드는 보존합니다. 호스트가 철회 요청을 보내지 않거나 갱신 요청이 없으면 즉시 감지할 수 없으므로, 90일 동안 쓰지 않은 연결의 인증 정보는 자동으로 만료시킵니다. 사용 중인 연결은 갱신할 때마다 기한이 연장됩니다. 개인 키 JWT 클라이언트 철회, Google 서명 이벤트, 이미 발송된 요청 취소, 관련 참조·작업의 전체 삭제는 미지원입니다. 접근 불가능한 토큰 참조는 기존 TTL로 정리하고 공유 Google 계정의 다른 호스트 기록은 임의로 제거하지 않습니다. 로컬 및 공식 Firestore 에뮬레이터에서 합성 OAuth로 검증하며 실제 연결 해제는 별도 검증이 필요합니다.
-
-**Worker 연결 확인:** 새 Gateway는 검증된 다운스트림 JWT/JTI에 연결된 무작위 grant 키와 Google subject를 기존 암호화 작업 봉투 안에 추가합니다. 새 Worker는 실행 직전 subject 일치와 grant 상태를 확인하고, 각 Drive MCP 호출·CLI 다운로드 시작·유료 요청(분할 재요청 포함)·전사문 저장 전에도 확인합니다. Firestore의 기존 OAuth 레코드에서 만료/폐기 필드만 읽고 별도 차단 표시를 확인합니다. 자격 증명 복호화, 추가 DB, 별도 IAM 권한은 필요하지 않도록 설계했습니다. 누락·만료·철회·확인 불가 시 새 요청을 시작하지 않습니다. 이미 보낸 API 호출을 취소하거나 과금을 되돌릴 수 없고 확인 직후 철회되는 경쟁 조건은 남습니다. 작업 중 철회가 확인되면 새 전사문/초안 저장을 막습니다. 완료 영수증(전사문 파일 ID 등)에는 만든 연결의 해시를 기록하고 그 연결이 철회되면 삭제합니다. 다른 연결의 영수증은 유지합니다. 원본 ID의 해시와 작업 ID만 담은 중복 과금 방지 기록은 7일 뒤 만료됩니다. 기존 `inference_started` 기록이 남으면 자동 재전사를 유도하지 마세요.
-
-작업 봉투는 파일 ID, 액세스 토큰, 만료 시각, 연결별 grant 키, Google subject의 다섯 필드만 지원합니다. 누락되거나 형식이 맞지 않는 작업은 전사 시작 전에 거부합니다. 일반 조회와 기존 OAuth 저장 영역은 변경하지 않습니다.
-
-**호환되지 않는 작업 프로토콜 변경:** 이전 프로토콜을 유지하는 전환 모드는 두지 않습니다. 전체 CI와 불변 이미지, 현재 구성 및 활성/미확인 실행 부재를 검증하고, 정확한 이미지 쌍과 성공한 CI를 `strict_cutover_review`에 기록합니다. `update-cloud-run.sh --strict-cutover`는 기존 배포에서 Worker를 먼저 교체한 후 Gateway를 교체합니다. 순차 업데이트 중 새 전사를 요청하면 이전 형식은 유료 호출 전에 실패할 수 있으므로 전환 중 새 작업 요청을 피합니다. 실패 시 실제 배포 상태를 확인하고 새 프로토콜 기준으로 복구하며, 보호 기능을 제거하는 구형 Worker 롤백은 하지 않습니다. 검증된 운영 구성·이미지를 보존하고 사용하지 않는 이전 리비전 및 생성물을 정리합니다. 작업 영수증, 기존 전사문, 중복 과금 방지 기록은 프로토콜 호환 코드와 구분해 보존합니다.
-
-**연결별 전사 초안 보호:** 새 출판 초안과 승인 재개는 원래 연결의 해시 식별값에 묶이며 동일 Google 계정의 다른 연결에서도 초안의 복호화·승인 재개를 허용하지 않습니다. 기존 작업 봉투와 동일한 grant 확인을 초안 저장 전후, 복호화 전, Drive 호출 전에 적용합니다. 해당 grant의 철회가 확정되면 기존 Firestore 컬렉션에서 연결 해시로 임시 기록을 조회해 완료 영수증을 삭제하고, 미완료 기록에서는 암호화된 초안 및 연결 식별값을 제거합니다. 중복 비용 방지에 필요한 최소 작업 기록은 원래 만료 시각까지 유지하며 `publication_revoked` 상태에서는 자동 또는 명시적 작업 재시작도 차단합니다. 정리 실패는 권한 철회를 취소하지 않으며 접근은 계속 거부되고 남은 암호화 초안은 기존 24시간 만료 정책으로 처리됩니다. 다른 연결과 Drive 사용자 파일은 건드리지 않습니다. 이전 연결 정보 없는 초안과 승인 상태의 호환이나 복구는 지원하지 않고 기존 만료 정책을 따릅니다. 이미 외부로 발송된 쓰기는 취소할 수 없으며 호스트에 전달된 암호화 승인 상태를 원격에서 직접 지울 수 없습니다. 실제 연결 철회 및 사용자 승인 복구는 별도 검증 대상입니다.
-
-**Google 자체 권한 철회 신호:** [Cross-Account Protection (RISC)](https://developers.google.com/identity/protocols/risc)는 서비스 약관 동의, RISC API 및 이벤트 스트림 구성이 별도로 필요하고 Workspace 계정에는 이벤트를 제공하지 않습니다. 현재는 등록하지 않습니다. 도입 시 Google 서명키/issuer/audience 검증과 이벤트 JTI의 중복 방지, 토큰별 식별자·검증된 subject의 대응, 재동의/회전 이후 늦게 도착한 이벤트, 놓친 이벤트를 모두 고려해야 합니다. Google 이벤트는 호스트의 무통지 연결 해제를 알려 주는 기능이 아닙니다. 서로 다른 호스트가 동일 Google subject를 쓰므로 subject만으로 전체 연결을 삭제하거나 원본·전사문·공유 프로필을 지우지 않습니다. 미확인 prefix/해시나 오래된 이벤트를 근거로 정상 grant를 폐기하지 않습니다. 현 단계는 호스트 표준 철회 요청 및 Google 갱신 거부를 이용한 감지와 Worker 연결 확인으로 범위를 제한합니다.
+호스트 하나만 해제할 때는 그 호스트에서 연결을 삭제합니다. Google 계정의 앱 권한을 철회하면 **같은 프로젝트를 쓰는 다른 호스트의 연결도 끊깁니다.** 호스트가 서버에 알리지 않은 해제는 즉시 감지하지 못하며 90일 뒤 만료됩니다.
 
 **서버를 보존하는 전체 계정 초기화:** 모든 호스트의 연결을 해제하고 Google 계정의 제3자 앱 권한을 실제로 철회한 뒤, 전사가 없는 상태에서 다음 명령을 실행합니다. 첫 명령은 읽기 전용 미리보기입니다.
 
@@ -282,7 +230,7 @@ python3 scripts/cloud-run-resources.py disconnect-all --apply --google-grant-rev
 
 앱 전용 Firestore의 모든 문서와 완료 실행 기록을 지우고 Gateway는 비공개로 둡니다. 버킷·DB·설치 설정과 Drive 원본·전사문은 유지합니다. 전용 단일 계정 프로젝트에만 사용하며, 원본 권한 재승인 후 다시 연결합니다. 실제 Google 권한 철회는 사용자 조치입니다. Cloud Logging 등 플랫폼 보존 정책은 별도로 적용됩니다. 로컬 CLI를 함께 사용했다면 아래 완전 제거 항목의 로컬 인증 정리도 수행하되, 서버와 패키지를 계속 사용할 경우 삭제하지 않아도 됩니다.
 
-**만료 정책 설정 확인:** 새 설치는 기본 TTL을 구성합니다. 기존 배포에서 TTL을 설정해야 할 경우 `python3 scripts/cloud-run-resources.py retention`을 실행하세요. 작업 실행 로그와 이미지 정리는 앞의 배포 검증 후 정리 절차를 따릅니다.
+### 문제 해결
 
 | 현상 | 확인할 설정 |
 | --- | --- |
@@ -291,6 +239,11 @@ python3 scripts/cloud-run-resources.py disconnect-all --apply --google-grant-rev
 | 연결 시 `403` | Cloud Run 서비스의 비공개 상태. `scripts/enable-mcp-access.sh` 실행 |
 | Google 계정 권한 오류 | OAuth 테스트 사용자, 로그인 이메일, Cloud Run `SCRIBEFLOW_GOOGLE_EMAIL` 일치 여부 |
 | 전사 작업 실패 | [Cloud Run Job 실행 로그](https://console.cloud.google.com/run/jobs)의 `scribeflow-transcribe` 확인 (토큰·비밀은 공유하지 않음) |
+| `google_workspace_cli_unavailable` / `google_workspace_cli_error` | 고정된 CLI를 읽거나 검증하지 못함 / 파일 전송 실패 |
+| `google_mcp_error` | Drive 검색·정보·저장 실패 |
+| `cloud_scratch_capacity` | 임시 디스크 공간 부족 |
+| `no_audio_track` / `multiple_audio_tracks` | 음성이 없거나 음성 트랙이 여러 개인 영상 |
+| `unreadable_media` / `audio_extraction_failed` | 읽거나 음성을 꺼낼 수 없는 파일 |
 | 공유받은 폴더의 파일 검색 실패 | 연결한 Google 계정의 해당 파일 접근 권한 확인 |
 
 ## 완전 제거
@@ -300,7 +253,7 @@ python3 scripts/cloud-run-resources.py disconnect-all --apply --google-grant-rev
 1. **모든 MCP 호스트**: ScribeFlow 연결을 삭제합니다. ScribeFlow 자체를 완전히 해제할 때에는 Google 계정의 [제3자 앱 연결](https://myaccount.google.com/connections)에서 접근 권한도 철회합니다. 하나의 호스트만 연결 해제하는 경우 다른 호스트의 연결과 공유되는 Google 권한은 임의로 철회하지 않습니다.
 2. **Cloud Shell**: 저장소를 다시 클론하거나 기존 `~/ScribeFlow`에서 아래 스크립트를 실행합니다. 먼저 **dry-run으로 제거 대상 목록**을 확인합니다.
 
-   진행 중인 전사가 끝난 뒤 제거하세요. 실제 제거 스크립트는 알려진 Worker의 실행 목록을 변경 전과 Gateway 제거 직후에 각각 확인합니다. 실행이 남아 있거나 목록 조회에 실패하면 Worker 및 공유 인증·복구 데이터를 보존하고 중단합니다. Gateway 제거 뒤 새 실행이 확인되어 중단되었다면 해당 실행의 종료를 확인한 후 제거를 재개해야 합니다. 제거 중에는 별도의 수동 실행을 시작하지 마세요. 이 검사는 완전 제거의 안전장치이며 일반 MCP 연결 해제의 자동 데이터 삭제를 구현한 것은 아닙니다. 프로젝트 ID만 지정하면 모든 리전에서 실제 ScribeFlow 서비스·Job·Registry를 찾습니다. 이전 리전의 표준 Job이나 Gateway 제거 후 남은 Job도 포함됩니다. 앱 전용 서비스 계정과 데이터베이스를 공유하므로 일부 리전만 제거하는 명령이 아닙니다. 수동 연결한 별도 이름의 Job은 전용 Worker 계정을 사용하는 경우에만 제거합니다.
+   진행 중인 전사가 끝난 뒤 제거하세요. 실행이 남아 있거나 목록을 조회하지 못하면 스크립트가 Worker와 인증 데이터를 보존하고 중단하므로, 실행이 끝난 뒤 다시 실행하세요. 프로젝트 ID만 지정하면 모든 리전에서 실제 ScribeFlow 서비스·Job·Registry를 찾습니다. 이전 리전의 표준 Job이나 Gateway 제거 후 남은 Job도 포함됩니다. 앱 전용 서비스 계정과 데이터베이스를 공유하므로 일부 리전만 제거하는 명령이 아닙니다. 수동 연결한 별도 이름의 Job은 전용 Worker 계정을 사용하는 경우에만 제거합니다.
 
    ```bash
    export GCP_PROJECT='YOUR_PROJECT_ID'
