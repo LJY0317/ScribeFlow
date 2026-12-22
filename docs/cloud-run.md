@@ -27,14 +27,14 @@ cd ~/ScribeFlow
 
 로컬 CLI도 동일한 Drive 전사 코드를 사용하며, 음성은 공식 Workspace CLI로 다운로드합니다. 직접 REST 및 rclone fallback은 없습니다. [README의 연결 방법](../README.md)을 참고하세요.
 
-**검증 상태:** 공식 Drive MCP 조회·검색·작은 파일 다운로드·TXT/MD 생성과 조건부 갱신, 공식 Workspace CLI 대용량 음성 다운로드, GPT 전사 및 TXT 생성과 완료 상태 조회를 실제 환경에서 확인했습니다. 최신 연결별 Worker에서 241,876,404바이트 녹음의 SHA-256을 확인하고 기존 전사문을 새 추론이나 Drive 쓰기 없이 재사용했습니다. 연결별 초안 보호와 공식 Firestore 조건부 commit API는 에뮬레이터에서 검증했고, 실제 운영의 작업 예약 및 재사용 전용 실행도 확인했습니다. 검증된 현재 Gateway·Worker 설정을 실제 재적용한 후 기존 OAuth 연결·전사 이력·작업 영수증과 동일한 IAM 구성을 확인했습니다. 사용자 승인 복구, 실제 연결 해제 및 삭제된 인프라 전체의 재해 복구는 별도 확인이 필요합니다. 유료 전사를 단순 회귀 시험 때문에 반복하지 않습니다.
+**검증 상태:** 공식 Drive MCP 조회·검색·작은 파일 다운로드·TXT/MD 생성과 조건부 갱신, 공식 Workspace CLI 대용량 음성 다운로드, GPT 전사 및 TXT 생성과 완료 상태 조회, 영상의 음성 전사, 전사문의 휴지통 이동, Google Docs로 변환한 전사문의 이력 조회를 실제 환경에서 확인했습니다. 수 GB 크기의 영상은 아직 실제로 시험하지 않았습니다. 최신 연결별 Worker에서 241,876,404바이트 녹음의 SHA-256을 확인하고 기존 전사문을 새 추론이나 Drive 쓰기 없이 재사용했습니다. 연결별 초안 보호와 공식 Firestore 조건부 commit API는 에뮬레이터에서 검증했고, 실제 운영의 작업 예약 및 재사용 전용 실행도 확인했습니다. 검증된 현재 Gateway·Worker 설정을 실제 재적용한 후 기존 OAuth 연결·전사 이력·작업 영수증과 동일한 IAM 구성을 확인했습니다. 사용자 승인 복구, 실제 연결 해제 및 삭제된 인프라 전체의 재해 복구는 별도 확인이 필요합니다. 유료 전사를 단순 회귀 시험 때문에 반복하지 않습니다.
 
 ### 원격 대용량 전송
 
-검색·파일 정보·전사문 저장은 공식 Drive MCP가, **파일 내용 읽기는 모두 공식 Workspace CLI(`gwscli`)가** 담당합니다. 녹음, 재사용·교체를 확인할 기존 TXT/Markdown, Gateway의 전사 이력 조회와 저장 복구가 같은 코드를 사용합니다. MCP의 `download_file_content`와 그 10 MB 제한은 사용하지 않습니다.
+검색·파일 정보·전사문 저장은 공식 Drive MCP가, **저장된 파일의 내용 읽기는 모두 공식 Workspace CLI(`gwscli`)가** 담당합니다. 내려받을 파일이 없는 Google Docs 전사문만 공식 Drive MCP의 `read_file_content`로 읽습니다. 녹음, 재사용·교체를 확인할 기존 TXT/Markdown, Gateway의 전사 이력 조회와 저장 복구가 같은 코드를 사용합니다. MCP의 `download_file_content`와 그 10 MB 제한은 사용하지 않습니다.
 
 - **인증:** 연결된 계정의 Google 액세스 토큰을 공식 환경변수 `GWSCLI_OAUTH_TOKEN`으로 CLI 자식 프로세스에만 전달합니다. 명령 인수·파일·로그에는 남기지 않으며, 매번 빈 임시 HOME을 사용하므로 다른 CLI 로그인을 쓰지 않습니다. 계정별 추가 로그인이나 프로필 등록이 필요 없습니다. Workspace CLI 1.0.24 이상과 AI 에이전트용 OAuth 클라이언트가 필요합니다.
-- **무결성:** 녹음은 크기와 전후 ETag를 확인하고 SHA-256을 계산한 뒤에만 전사로 넘깁니다. TXT/Markdown은 10 MB까지 읽으며 크기와 기록된 본문 지문을 확인합니다. 다운로드에 실패하면 유료 전사를 시작하지 않습니다.
+- **무결성:** 녹음은 크기와 전후 ETag를 확인하고 SHA-256을 계산한 뒤에만 전사로 넘깁니다. 텍스트 파일은 30 MB까지 읽으며 크기와 기록된 본문 지문을 확인합니다. 다운로드에 실패하면 유료 전사를 시작하지 않습니다.
 - **CLI 고정:** Google은 최신 버전만 하나의 가변 URL로 배포합니다. 설치·갱신 스크립트는 [검토된 릴리스](../scripts/gwscli-release.json)의 크기와 SHA-256을 확인해 프로젝트의 비공개 버킷 `PROJECT_ID-scribeflow-tools`에 해시 이름으로 보관하고, 두 서비스 계정에 읽기 권한만 부여합니다. Gateway와 Worker는 배포 설정 `SCRIBEFLOW_GWSCLI_SHA256`과 일치하는 사본만 실행합니다. 따라서 Google이 새 버전을 배포해도 운영 중인 설치는 멈추지 않습니다. 버킷에는 사용자 데이터나 토큰을 저장하지 않으며, 공개 이미지에 Google 바이너리를 재배포하지 않습니다.
 - **CLI 갱신:** 새 릴리스를 검토해 `scripts/gwscli-release.json`을 바꾸고 `python3 scripts/check-gwscli-release.py`로 확인한 뒤 갱신 스크립트를 실행합니다. 이전 사본은 복구용으로 남습니다. 처음 설치하는 시점에 공식 파일이 검토된 릴리스와 다르면 변경 전에 중단합니다.
 - **용량:** [Cloud Run 임시 디스크](https://docs.cloud.google.com/run/docs/configuring/jobs/ephemeral-disk)를 `/scratch`에 마운트하고, 원본 크기와 512 MiB 여유분을 확인합니다. 9GB를 넘는 파일은 작업을 시작하기 전에 거부하고 컴퓨터에서 처리하는 방법을 안내합니다. 영상은 음성을 꺼낸 즉시 삭제합니다. 기본 10 GiB 디스크에서 원본·분할 파일·캐시는 작업 종료 시 제거됩니다.
@@ -131,11 +131,12 @@ Google Docs·Sheets·Slides 편집 및 파일 형식 변환은 기존 Google Dri
 
 ## 6. 사용 · 시험 · 운영
 
-- `transcribe_audio(file_id, keywords=None, prompt="", retry=False, language="auto", output_format="txt", model="", detail="plain", reuse_only=False)`: Google Drive 음성 파일 ID **한 개**를 받아 전사 작업을 시작합니다. 새 추론을 실행하면 선택 모델의 API 사용료가 발생할 수 있습니다. 기본 TXT 외에 `output_format="md"`로 Markdown 한 개를 직접 저장할 수 있습니다. 필요한 경우 `keywords`에 최대 20개의 고유명사·전문용어를, `prompt`에 500자 이내의 짧은 녹음 맥락을 전달할 수 있습니다. 실제 발언을 지어내는 프롬프트를 제공하지 마세요. **동일 파일 ID의 실행 중 전사 요청**은 Firestore에 원자적으로 예약해 기존 Cloud Run 작업을 재사용합니다. 성공한 작업이 있어도 새 요청은 현재 Drive·Worker 모델을 다시 확인합니다. 실패한 작업의 재시도에는 `retry=True`를 명시해야 합니다. 원본 SHA-256이 일치하는 기존 TXT·MD는 [공통 모델 갱신 정책](../README.md#기존-전사문과-모델-갱신-정책-cli-mcp-공통)에 따라 재사용(`skipped_existing`)하거나 지원되는 상위 모델로 갱신(`upgraded`)합니다. 갱신은 기존 형식·ID·위치를 유지하고 유료 API 호출이 발생합니다. 단, 이전 시도가 실행 여부를 확인할 수 없는 상태로 끝난 경우에는 2시간의 안전 유예시간 후에만 명시적 재시도가 가능합니다. 재시도는 API 사용료가 추가로 발생할 수 있으므로 반드시 기존 작업을 먼저 확인하세요.
+- `transcribe_audio(file_id, keywords=None, prompt="", retry=False, language="auto", output_format="txt", model="", detail="plain", reuse_only=False)`: Google Drive 음성 또는 영상 파일 ID **한 개**를 받아 전사 작업을 시작합니다. 새 추론을 실행하면 선택 모델의 API 사용료가 발생할 수 있습니다. 기본 TXT 외에 `output_format="md"`로 Markdown 한 개를 직접 저장할 수 있습니다. 필요한 경우 `keywords`에 최대 20개의 고유명사·전문용어를, `prompt`에 500자 이내의 짧은 녹음 맥락을 전달할 수 있습니다. 실제 발언을 지어내는 프롬프트를 제공하지 마세요. **동일 파일 ID의 실행 중 전사 요청**은 Firestore에 원자적으로 예약해 기존 Cloud Run 작업을 재사용합니다. 성공한 작업이 있어도 새 요청은 현재 Drive·Worker 모델을 다시 확인합니다. 실패한 작업의 재시도에는 `retry=True`를 명시해야 합니다. 원본 SHA-256이 일치하는 기존 전사문은 [공통 모델 갱신 정책](../README.md#기존-전사문과-모델-갱신-정책-cli-mcp-공통)에 따라 재사용(`skipped_existing`)하거나 지원되는 상위 모델로 갱신(`upgraded`)합니다. 갱신은 기존 형식·ID·위치를 유지하고 유료 API 호출이 발생합니다. 단, 이전 시도가 실행 여부를 확인할 수 없는 상태로 끝난 경우에는 2시간의 안전 유예시간 후에만 명시적 재시도가 가능합니다. 재시도는 API 사용료가 추가로 발생할 수 있으므로 반드시 기존 작업을 먼저 확인하세요.
 - `language` 옵션: 자동 감지(`auto`)가 기본값입니다. 한국어 등 입력 언어를 아는 경우에는 `ko`, `en`과 같은 힌트를 지정할 수 있습니다. 감지 실패 시 추가 재전사나 자동 재인코딩은 수행하지 않습니다. 큰 다중 오디오 트랙은 일부 트랙 유실을 막기 위해 명시적으로 중단합니다.
 - `retranscribe_audio(file_id, keywords=None, prompt="", language="auto", transcript_file_id="", output_format="txt", model="", detail="plain")`: 선택한 녹음을 다시 전사해 기존 전사문을 교체합니다. `output_format="md"`면 Markdown을 대상으로 합니다. 다른 폴더로 이동한 전사문은 `transcript_file_id`에 해당 Drive 파일 ID를 명시할 수 있습니다. 전사문 말꼬리의 원본 SHA-256이 현재 오디오와 일치해야 유료 전사를 시작하며, 기존 파일 ID 및 현재 폴더는 유지됩니다. 생략 시 원본 폴더의 동명 전사문을 우선 확인합니다. 이전 내용은 [Drive 버전 보관 정책](https://developers.google.com/workspace/drive/api/guides/manage-revisions)의 적용을 받습니다. 원격 MCP는 현재 연결된 Google 계정의 권한으로 직접 갱신합니다.
 - 원본 폴더에 선택 형식의 동명 전사문이 없으면 Drive에서 이름과 원본 SHA-256이 일치하는 후보 한 개만 갱신합니다. 여러 후보 또는 이름이 바뀐 파일은 `transcript_file_id`로 지정하세요. 원격 MCP에서는 원본 폴더에 접근할 수 없어도 원본을 다운로드하고 지정한 전사문을 편집할 수 있으면 재전사 가능합니다.
 - `get_transcription_status(operation)`: 실행 상태(`running` / `completed` / `failed`)와 종료 결과(`result`, 실제 `output_format`, `transcript_file_id`, `transcript_url`, `model`, `requested_model`, `detail`, 해당하는 경우 `upgrade_candidate_model`, 자동 갱신 시 `previous_model` 또는 `error_code`)를 조회합니다. 결과가 보관되지 않은 이전 실행이나 강제 종료에서는 상태만 반환할 수 있습니다. 조회는 새 전사를 시작하지 않습니다.
+- 전사 이력 조회(`list_transcriptions`, `get_transcription_history`)와 휴지통 이동(`trash_transcriptions`)은 [README](../README.md#chatgpt-원격-mcp-사용)를 참고하세요.
 
 ### Gemini 전사 모델 선택
 
