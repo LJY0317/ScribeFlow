@@ -225,6 +225,7 @@ class PublicationCheckpointTests(unittest.TestCase):
         from fastmcp.client.elicitation import ElicitResult as ClientElicitResult
         from fastmcp.server.auth import AccessToken
         from key_value.aio.stores.memory import MemoryStore
+        from mcp.shared.exceptions import MCPError
         from mcp.types import ElicitResult, InputRequiredResult, CallToolResult
         from scribeflow.cloud_gateway import create_server
         from scribeflow.drive_mcp import DriveApprovalChallenge, PROTOCOL_VERSION
@@ -252,6 +253,16 @@ class PublicationCheckpointTests(unittest.TestCase):
             self.assertEqual(drive.approval_reply.response.content, {"approval_choice": "ALLOW_ONCE"})
             return self.result
 
+        trashed = []
+
+        def trash(drive, file_ids):
+            if drive.approval_reply is None:
+                challenge = DriveApprovalChallenge("trash_file", {"fileId": file_ids[0]}, upstream)
+                challenge.document_version = "etag-1"
+                raise challenge
+            trashed.extend(file_ids)
+            return {"ok": True, "files": [{"status": "trashed"}]}
+
         async def no_auto_answer(*args):
             self.fail("The caller must supply the explicit wire response")
             return ClientElicitResult(action="decline")
@@ -269,12 +280,28 @@ class PublicationCheckpointTests(unittest.TestCase):
                 self.assertIsInstance(second, CallToolResult)
                 self.assertFalse(second.is_error)
                 self.assertEqual(second.structured_content["transcript_file_id"], "output-id")
+                # The same relay asks before trashing and binds the answer to that file.
+                file_id = "transcript_" + "t" * 20
+                asked = await client.session.call_tool("trash_transcriptions", {"transcript_file_ids": [file_id]}, allow_input_required=True)
+                self.assertIsInstance(asked, InputRequiredResult)
+                answer = {"approval_choice": ElicitResult(action="accept", content={"approval_choice": "ALLOW_ONCE"})}
+                with self.assertRaises(MCPError):
+                    await client.session.call_tool("trash_transcriptions", {"transcript_file_ids": ["x" * 20]}, allow_input_required=True,
+                        request_state=asked.request_state, input_responses=answer)
+                self.assertEqual(trashed, [])
+                declined = await client.session.call_tool("trash_transcriptions", {"transcript_file_ids": [file_id]}, allow_input_required=True,
+                    request_state=asked.request_state, input_responses={"approval_choice": ElicitResult(action="decline")})
+                self.assertEqual(declined.structured_content["status"], "approval_declined")
+                done = await client.session.call_tool("trash_transcriptions", {"transcript_file_ids": [file_id]}, allow_input_required=True,
+                    request_state=asked.request_state, input_responses=answer)
+                self.assertEqual(done.structured_content["files"][0]["status"], "trashed")
 
         with patch.dict(os.environ, settings), patch("scribeflow.cloud_gateway.CloudRunJobs") as jobs, \
              patch("scribeflow.cloud_gateway._oauth_store", side_effect=lambda *args: MemoryStore()), \
              patch("scribeflow.cloud_gateway.FirestoreJobClaims", return_value=self.claims), \
              patch("scribeflow.cloud_gateway.GrantCheckpoint", return_value=self.guard), \
              patch("fastmcp.server.dependencies.get_access_token", return_value=grant), \
+             patch("scribeflow.cloud_gateway.trash_transcripts", side_effect=trash), \
              patch("scribeflow.cloud_publication.publish_prepared", side_effect=publish):
             jobs.return_value.status.return_value = {"status": "completed", "execution": self.execution}
             asyncio.run(check())

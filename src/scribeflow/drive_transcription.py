@@ -3,18 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 from .cloud_run import normalize_output_format, normalize_transcription_model, normalize_transcription_detail, transcription_variant
-from .drive_mcp import DriveMCP, quote_query
+from .drive_mcp import DriveApprovalChallenge, DriveApprovalRequired, DriveMCP, DriveMCPError, quote_query
 from .drive_history import find_moved_matches, read_candidate as _read_candidate
 from .engine import SUPPORTED_SUFFIXES
 from .models import configured_model, model_spec
 from .media import MediaError, Origin, extract_audio
 from .linked_drive import can_add_to_folder
 from .pipeline import transcribe
-from .provenance import can_upgrade_transcript, model_upgrade_recommended, source_fingerprint, transcript_model, transcript_detail, transcript_source_name
+from .provenance import can_upgrade_transcript, contains_footer, model_upgrade_recommended, source_fingerprint, transcript_model, transcript_detail, transcript_source_name
 
 
 class DriveTranscriptionError(ValueError):
@@ -184,6 +185,36 @@ def publish_prepared(drive: DriveMCP, draft: PublicationDraft, *, reconcile: boo
     if not saved.get("id"):
         raise RuntimeError("Drive returned an unexpected upload result")
     return output({"id": saved["id"], "title": desired, "parentId": parent_id})
+
+
+def _trash_candidate(drive: DriveMCP, file_id: str) -> tuple[dict, bool]:
+    """The footer alone decides; Google enforces the account's own permissions."""
+    record = drive.metadata(file_id)
+    return record, bool(record.get("trashed")) or contains_footer(
+        drive.read_blob(record).decode("utf-8-sig", errors="ignore"))
+
+
+def trash_transcripts(drive: DriveMCP, file_ids: list[str]) -> dict:
+    """Move files with a ScribeFlow footer to Trash; one refusal does not stop the others."""
+    # Reading is slow and independent. Writes stay sequential and are never repeated.
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        checks = [(file_id, pool.submit(_trash_candidate, drive, file_id)) for file_id in dict.fromkeys(file_ids)]
+    results = []
+    for file_id, check in checks:
+        item = {"transcript_file_id": file_id}
+        results.append(item)
+        try:
+            record, has_footer = check.result()
+            item["transcript_name"] = record["title"]
+            if has_footer and not record.get("trashed"):
+                drive.call("trash_file", {"fileId": file_id})
+            item["status"] = "trashed" if has_footer else "not_a_transcript"
+        except DriveApprovalChallenge as challenge:
+            challenge.document_version = record.get("etag")
+            raise
+        except DriveMCPError as exc:
+            item.update(status="failed", reason="google_approval_required" if isinstance(exc, DriveApprovalRequired) else exc.reason)
+    return {"ok": all(item["status"] == "trashed" for item in results), "files": results}
 
 
 def transcribe_drive(credential, file_id: str, private: Path, *,

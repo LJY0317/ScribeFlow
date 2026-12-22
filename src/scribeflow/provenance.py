@@ -75,6 +75,11 @@ def source_fingerprint(transcript: str) -> str | None:
     return match["sha256"] if match else None
 
 
+def contains_footer(text: str) -> bool:
+    """Recognize a transcript even when notes were added below its footer."""
+    return bool(re.search(r"^<!-- ScribeFlow SHA256: [0-9a-f]{64} -->[ \t]*\r?$", text, re.MULTILINE))
+
+
 def transcript_model(transcript: str) -> dict | None:
     """Read recorded model details from current TXT; legacy SHA-only TXT has none."""
     footer = _FOOTER.search(transcript)

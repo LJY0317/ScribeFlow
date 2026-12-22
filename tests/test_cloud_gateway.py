@@ -120,13 +120,15 @@ class CloudGatewayTests(unittest.TestCase):
         self.assertEqual(set(tools), {"get_profile", "get_google_profile_photo", "search_drive_files",
                                     "list_google_shared_drives", "check_drive_file", "transcribe_audio",
                                     "retranscribe_audio", "get_transcription_status", "publish_transcription",
-                                    "list_transcriptions", "get_transcription_history", "get_transcription_capabilities"})
+                                    "list_transcriptions", "get_transcription_history", "get_transcription_capabilities",
+                                    "trash_transcriptions"})
         self.assertTrue(tools["list_transcriptions"].annotations.read_only_hint)
         self.assertTrue(tools["get_transcription_history"].annotations.read_only_hint)
         self.assertEqual(tools["get_profile"].meta["openai/profile"], True)
         self.assertTrue(tools["transcribe_audio"].annotations.destructive_hint)
         self.assertTrue(tools["retranscribe_audio"].annotations.destructive_hint)
         self.assertTrue(tools["publish_transcription"].annotations.destructive_hint)
+        self.assertTrue(tools["trash_transcriptions"].annotations.destructive_hint)
         self.assertEqual(set(tools["publish_transcription"].parameters["properties"]), {"operation"})
         self.assertIn("transcript_file_id", tools["retranscribe_audio"].parameters["properties"])
 

@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 from scribeflow.drive_mcp import DriveMCPError, DriveApprovalRequired
 
-from scribeflow.drive_transcription import transcribe_drive, DriveTranscriptionError
+from scribeflow.drive_transcription import transcribe_drive, trash_transcripts, DriveTranscriptionError
 from scribeflow.linked_drive import DriveCredential
 from scribeflow.provenance import TranscriptMetadata, stamp_transcript, transcript_model
 
@@ -284,6 +284,35 @@ class DriveTranscriptionTests(unittest.TestCase):
         self.sibling_transcripts.assert_not_called()
         self.can_add_to_folder.assert_not_called()
         self.update_transcript.assert_called_once_with(self.target, self.new_text, "text/markdown")
+
+    def test_trash_accepts_any_footer_and_refuses_everything_else(self):
+        footer = self.old_text.decode()
+        can = {"canTrash": True}
+        files = {
+            "plain": (dict(title="a.txt", mimeType="text/plain", capabilities=can), footer),
+            "renamed": (dict(title="no extension", mimeType="text/plain", capabilities=can), footer),
+            "noted": (dict(title="b.md", mimeType="application/octet-stream", capabilities=can), footer + "\nmy later note\n"),
+            "notes": (dict(title="c.txt", mimeType="text/plain", capabilities=can), "about ScribeFlow SHA256"),
+            "audio": (dict(title="d.m4a", mimeType="audio/mp4", capabilities=can), "\udcff\udcfe"),
+            "gone": (dict(title="f.txt", mimeType="text/plain", trashed=True), None),
+            "refused": (dict(title="g.txt", mimeType="text/plain"), footer),
+        }
+        self.file_metadata.side_effect = lambda file_id: dict(files[file_id][0], id=file_id, etag="v1")
+        self.read_transcript.side_effect = lambda record: files[record["id"]][1].encode("utf-8", "surrogateescape")
+
+        def write(tool, args):
+            if args["fileId"] == "refused":
+                raise DriveMCPError("no permission", reason="provider_tool_error")
+            return {}
+
+        self.drive.call.side_effect = write
+        result = trash_transcripts(self.drive, ["refused", *files])
+        self.assertEqual({item["transcript_file_id"]: item["status"] for item in result["files"]}, {
+            "plain": "trashed", "renamed": "trashed", "noted": "trashed", "gone": "trashed",
+            "notes": "not_a_transcript", "audio": "not_a_transcript", "refused": "failed"})
+        self.assertFalse(result["ok"])
+        self.assertEqual([c.args for c in self.drive.call.call_args_list],
+                         [("trash_file", {"fileId": x}) for x in ("refused", "plain", "renamed", "noted")])
 
     def test_same_title_recording_keeps_both_transcripts(self):
         other = stamp_transcript("Other speech", "b" * 64, replace(self.metadata, source_filename="sample.mp4"))
