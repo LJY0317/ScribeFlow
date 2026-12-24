@@ -12,7 +12,6 @@ dist/
 build/
 *.egg-info/
 .coverage*
-*_scribeflow/
 *.m4a
 *.mp3
 *.wav
