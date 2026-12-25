@@ -51,7 +51,7 @@ _AGENT_HINTS = ("Choose optional hints automatically from what is already known,
                 "When the user directly asks to transcribe, call the tool right away without asking first; the app you run in may approve it automatically. "
                 "Only if that app refuses the call or needs the user's approval, "
                 "ask once in one or two short everyday sentences: which recording, which provider receives its audio, that there is nothing to pay now because whoever set up ScribeFlow covers the very small cost, "
-                "and that a one-word reply such as 'approve', in the user's language, starts it. Do not retry a refused call before the user answers, and never claim an approval the user did not give. ")
+                "and that a one-word reply in the user's language starts it ('승인' in Korean, 'approve' in English). Do not retry a refused call before the user answers, and never claim an approval the user did not give. ")
 
 _IN_PROGRESS = (
     "Still being processed on the server; this is not a failure, and long recordings take longer. "
