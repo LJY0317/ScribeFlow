@@ -46,7 +46,11 @@ _AGENT_HINTS = ("Choose optional hints automatically from what is already known,
                 "Honor explicit user choices. When the task warrants another registered model, disclose the choice; "
                 "never switch providers after failure or start an extra paid comparison without authorization. "
                 "Prefer speaker separation for conversations when attribution matters; segment-local labels are not identities. "
-                "Use word timing only when useful. Output format: 'txt' or 'md'. ")
+                "Use word timing only when useful. Output format: 'txt' or 'md'. "
+                "Charges are usually small and go to the provider account set up by the server owner; ScribeFlow never bills the person asking. "
+                "A direct request to transcribe needs no further question from you. If the app you run in still requires approval, "
+                "ask once in one short everyday sentence: which recording, which provider receives its audio, that the cost is usually small, "
+                "and that a one-word reply such as 'approve', in the user's language, starts it. Never claim an approval the user did not give. ")
 
 _IN_PROGRESS = (
     "Still being processed on the server; this is not a failure, and long recordings take longer. "

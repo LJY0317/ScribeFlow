@@ -159,6 +159,7 @@ class CloudGatewayTests(unittest.TestCase):
             for key in ("keywords", "prompt", "language", "model", "detail", "output_format"):
                 self.assertTrue(tool.parameters["properties"][key]["description"])
             self.assertIn("file name, folder path, metadata or conversation", tool.description)
+            self.assertIn("Never claim an approval", tool.description)
         self.assertIn("file_id", schema.get("required", []))
         self.assertNotIn("keywords", schema.get("required", []))
         self.assertNotIn("prompt", schema.get("required", []))
