@@ -99,6 +99,14 @@ class DriveHistoryTests(unittest.TestCase):
         self.assertNotIn("untrusted arbitrary message", str(result))
         self.assertEqual(self.drive.read_blob.call_count, 2)
 
+    def test_hyphenated_source_id_is_searched_in_parts_but_matched_exactly(self):
+        source_id = "1AB_cd-EF23gh-IJ45kl"
+        self.drive.read_blob.return_value = self.text.replace(self.source_id.encode(), source_id.encode())
+        found = list_transcriptions(self.drive, source_file_id=source_id)["transcriptions"]
+        self.assertEqual([row["source_drive_file_id"] for row in found], [source_id])
+        self.assertIn("fullText contains '1AB_cd EF23gh IJ45kl'", self.drive.search_page.call_args.args[0])
+        self.assertEqual(list_transcriptions(self.drive, source_file_id="1AB_cd-IJ45kl-EF23gh")["transcriptions"], [])
+
     def test_read_approval_is_not_silently_bypassed(self):
         self.drive.read_blob.side_effect = DriveApprovalRequired("approval required")
         with self.assertRaises(DriveApprovalRequired):

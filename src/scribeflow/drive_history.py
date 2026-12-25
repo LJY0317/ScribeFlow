@@ -90,7 +90,9 @@ def list_transcriptions(drive, *, page_token: str = "", scope: str = "accessible
     if scope == "owned":
         query += " and owner = 'me'"
     if not scan_all:
-        terms = [source_file_id, source_sha256] if source_file_id or source_sha256 else ["ScribeFlow"]
+        # With the type filter, Drive finds nothing for a term containing hyphens. Its parts
+        # only select candidates; the recorded ID in the footer is compared exactly below.
+        terms = [source_file_id.replace("-", " "), source_sha256] if source_file_id or source_sha256 else ["ScribeFlow"]
         query += " and (" + " or ".join("fullText contains " + quote_query(t) for t in terms if t) + ")"
     page = drive.search_page(query, page_token, page_size=20)
     items, seen = [], set()
