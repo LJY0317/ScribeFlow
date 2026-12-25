@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ScribeFlow</title>
+<style>
+:root { color-scheme: light dark; }
+body { margin: 0; font: 1rem/1.65 system-ui,sans-serif; }
+main { max-width: 44rem; margin: 4rem auto; padding: 0 1.5rem; }
+h1 { font-size: clamp(2rem,6vw,3rem); line-height: 1.15; margin: 0 0 1rem; }
+h2 { font-size: 1.2rem; margin: 1.8rem 0 .35rem; }
+p { margin: .5rem 0 1rem; }
+.lead { font-size: 1.2rem; }
+nav { display: flex; flex-wrap: wrap; gap: .5rem 1rem; border-top: 1px solid; margin-top: 2.5rem; padding-top: 1rem; }
+</style>
+</head>
+<body><main>
+<h1>ScribeFlow</h1>
+<p class="lead">Turn a Google Drive recording into a text transcript.</p>
+<h2>How to use it</h2><ol><li>Connect your Google account to ScribeFlow in your MCP client, such as ChatGPT.</li><li>Select a recording with its Google Drive link or file ID.</li><li>Request a transcript. ScribeFlow saves the result as TXT or Markdown in Google Drive, subject to your permissions.</li></ol>
+<h2>Why Google Drive access is requested</h2><p>ScribeFlow uses Drive access to find the recording you select, download it for transcription, check for a matching transcript, and save or update the result. It can also check existing transcript files and their source fingerprints when you ask for transcription history.</p>
+<p><a href="https://github.com/LJY0317/ScribeFlow">Source code and usage documentation</a></p>
+<nav aria-label="ScribeFlow"><a href="./">ScribeFlow</a> <a href="privacy">Privacy Policy</a> <a href="terms">Terms of Use</a></nav>
+</main></body></html>

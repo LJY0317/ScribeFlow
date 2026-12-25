@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ScribeFlow Privacy Policy</title>
+<style>
+:root { color-scheme: light dark; }
+body { margin: 0; font: 1rem/1.65 system-ui,sans-serif; }
+main { max-width: 44rem; margin: 4rem auto; padding: 0 1.5rem; }
+h1 { font-size: clamp(2rem,6vw,3rem); line-height: 1.15; margin: 0 0 1rem; }
+h2 { font-size: 1.2rem; margin: 1.8rem 0 .35rem; }
+p { margin: .5rem 0 1rem; }
+.lead { font-size: 1.2rem; }
+nav { display: flex; flex-wrap: wrap; gap: .5rem 1rem; border-top: 1px solid; margin-top: 2.5rem; padding-top: 1rem; }
+</style>
+</head>
+<body><main>
+<h1>ScribeFlow Privacy Policy</h1>
+<p>Last updated December 16, 2026</p>
+<h2>Data accessed and used</h2><p>ScribeFlow uses Google Sign-In to identify your connected account. It requests your Google account identifier, email address, profile information, and Google Drive access. It uses Drive file metadata and folder permissions to find recordings and their destination folders, reads selected recordings for transcription, and reads candidate TXT or Markdown files to check transcript history and source fingerprints. It writes transcript files and their source and processing metadata back to your Drive.</p>
+<h2>Processing and sharing</h2><p>The hosted service runs on Google Cloud. For a new transcription, ScribeFlow sends the selected recording or its audio segments, and any supplied transcription hints, to the configured speech-to-text provider. OpenAI is the default provider. Where the Google Gemini transcription option is available, Google processes the audio when you select that option. The transcript and file link are returned or saved as needed for the requested workflow. The connected MCP client receives the result and relevant status or file metadata.</p>
+<p>ScribeFlow uses and transfers Google API data to provide the features you request. ScribeFlow does not sell this data or use it for advertising or to train generalized AI models. Its use and transfer of Google API data are subject to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including its Limited Use requirements.</p>
+<h2>Storage and retention</h2><p>The hosted service stores authorization records to maintain your connection. Audio and intermediate files are processed in temporary job storage. Transcripts you save remain in your Drive until you delete them there. A transcript awaiting Drive approval can be stored in an encrypted draft for up to 24 hours. Short-lived job records help track work and prevent duplicate transcription requests. Cloud service logs and audit records are kept under the applicable retention settings.</p>
+<h2>Disconnecting or requesting deletion</h2><p>You can disconnect ScribeFlow in your MCP client and remove its Google access in <a href="https://myaccount.google.com/connections">Google Account connections</a>. For questions or deletion requests about hosted ScribeFlow records, use the support contact shown on the Google consent screen. For general questions, see the <a href="https://github.com/LJY0317/ScribeFlow">ScribeFlow repository</a>.</p>
+<nav aria-label="ScribeFlow"><a href="./">ScribeFlow</a> <a href="privacy">Privacy Policy</a> <a href="terms">Terms of Use</a></nav>
+</main></body></html>
