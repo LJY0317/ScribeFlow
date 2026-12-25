@@ -31,6 +31,12 @@ class CloudGatewayTests(unittest.TestCase):
                            side_effect=lambda project: MemoryStore()):
                     return create_server()
 
+    def test_tools_name_the_configured_provider(self):
+        for model, provider in (("gpt-transcribe", "OpenAI"), ("gemini-3.5-transcribe", "Google")):
+            tools = {tool.name: tool for tool in asyncio.run(self.server(SCRIBEFLOW_TRANSCRIPTION_MODEL=model).list_tools())}
+            for name in ("transcribe_audio", "retranscribe_audio"):
+                self.assertIn(f"{model}: {provider} receives the audio", tools[name].description)
+
     def test_oauth_storage_adds_native_expiry_without_changing_sdk_format(self):
         from datetime import datetime, timezone
         from scribeflow.cloud_gateway import _oauth_store

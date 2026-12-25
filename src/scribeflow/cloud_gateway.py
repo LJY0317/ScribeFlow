@@ -22,7 +22,7 @@ from .drive_history import list_transcriptions as list_drive_transcriptions
 from .drive_transcription import trash_transcripts
 from mcp.types import InputRequiredResult
 from .engine import SUPPORTED_SUFFIXES
-from .models import configured_model, capabilities
+from .models import configured_model, capabilities, model_spec
 from .linked_drive import (
     DRIVE_SCOPE,
     MIN_TOKEN_SECONDS,
@@ -235,6 +235,8 @@ def create_server():
         jobs, FirestoreJobClaims(os.environ["GOOGLE_CLOUD_PROJECT"], jobs.session),
     )
     default_model = configured_model()
+    agent_hints = _AGENT_HINTS + (f"The default model here is {default_model}: {model_spec(default_model).provider} receives the audio "
+                                  "unless another model is chosen. ")
 
     # Cloud Run scales to zero. The SDK's default process-local state key
     # would reject an approval returned after a cold start. Derive a distinct
@@ -412,7 +414,7 @@ def create_server():
         description=(
             "Transcribe one Google Drive recording by file ID: audio, or the sound of a video up to 9 GB "
             "(the picture is never sent to the provider). A video without sound or with several audio tracks stops without a provider charge. New inference incurs selected provider charges. "
-            + _AGENT_HINTS +
+            + agent_hints +
             "Model-specific variants can use separate siblings, preserving the ordinary transcript. "
             "Wait for any active job on the same source to finish before requesting a different model or detail. "
             "Matching adjacent TXT or Markdown transcripts are reused without another paid request unless "
@@ -443,7 +445,7 @@ def create_server():
             "or a registered explicitly selected model and replace the existing ScribeFlow transcript in place. "
             "This incurs the selected provider's charges. "
             "Only use when the user explicitly requests replacing that transcription. "
-            + _AGENT_HINTS +
+            + agent_hints +
             "output_format must match the existing file: 'txt' (default, plain text) or 'md' (Markdown). "
             "Requires an existing transcript whose recorded source SHA-256 matches the audio. "
             "Set transcript_file_id to select the existing transcript explicitly, including after it has moved to another Drive folder; "
