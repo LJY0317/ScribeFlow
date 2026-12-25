@@ -158,7 +158,7 @@ class CloudGatewayTests(unittest.TestCase):
             self.assertNotIn("detail", tool.parameters.get("required", []))
             for key in ("keywords", "prompt", "language", "model", "detail", "output_format"):
                 self.assertTrue(tool.parameters["properties"][key]["description"])
-            self.assertIn("known and useful", tool.description)
+            self.assertIn("file name, folder path, metadata or conversation", tool.description)
         self.assertIn("file_id", schema.get("required", []))
         self.assertNotIn("keywords", schema.get("required", []))
         self.assertNotIn("prompt", schema.get("required", []))
@@ -282,7 +282,13 @@ class CloudGatewayTests(unittest.TestCase):
                          patch("scribeflow.cloud_gateway.DeduplicatingCloudRunJobs.start",
                                return_value=submitted) as launch:
                         result = await client.call_tool("transcribe_audio", {"file_id": file_id, "reuse_only": True})
-                        self.assertEqual(result.structured_content, submitted)
+                        self.assertEqual({**submitted, "note": result.structured_content["note"]}, result.structured_content)
+                        self.assertIn("not a failure", result.structured_content["note"])
+                        for state, explained in (("running", True), ("completed", False), ("failed", False)):
+                            with patch("scribeflow.cloud_gateway.DeduplicatingCloudRunJobs.status",
+                                       return_value={"status": state}):
+                                polled = await client.call_tool("get_transcription_status", {"operation": "op"})
+                            self.assertEqual("note" in polled.structured_content, explained)
                         check_file.assert_called_once()
                         self.assertEqual(check_file.call_args.args[0].access_token, grant.token)
                         self.assertEqual(check_file.call_args.kwargs, {})
