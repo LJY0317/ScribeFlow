@@ -38,6 +38,12 @@ _FINISH_CODES = {
 }
 
 
+def is_configured() -> bool:
+    from importlib.util import find_spec
+    return (bool(os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip())
+            and find_spec("google") is not None and find_spec("google.genai") is not None)
+
+
 def create_client():
     try:
         from google import genai
@@ -140,6 +146,14 @@ def transcribe_chunk(client, audio: Path, *, language: str, keywords: tuple[str,
             raise GeminiTranscriptionError("gemini_empty_response")
         raise GeminiTranscriptionError("gemini_no_parts")
     return "\n".join(texts), languages
+
+
+def refusal_reason(exc: Exception) -> str | None:
+    """Google does not report exhausted credits separately from its other limits."""
+    from google.genai.errors import ClientError
+    if not isinstance(exc, ClientError):
+        return None
+    return {429: "rate_limited", 401: "access_denied", 402: "access_denied", 403: "access_denied"}.get(exc.code)
 
 
 def confirmed_split_reason(exc: Exception, duration: float) -> str | None:

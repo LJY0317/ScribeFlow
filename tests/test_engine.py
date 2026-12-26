@@ -302,9 +302,10 @@ class LosslessAudioTests(unittest.TestCase):
                         transcribe_file(source, root / reason, model=MODEL, overlap_seconds=0)
                     self.assertEqual(generate.call_count, expected)
 
-    def test_openai_explicit_payload_rejection_splits_but_not_auth_error(self):
+    def test_openai_payload_rejection_splits_but_refusal_stops_and_can_be_sent_again(self):
         import httpx2 as httpx
         from openai import APIStatusError
+        from scribeflow.models import ProviderRefused
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             source = self.make_audio(root, ".m4a", duration=12)
@@ -319,9 +320,33 @@ class LosslessAudioTests(unittest.TestCase):
                     if status == 413:
                         transcribe_file(source, root / str(status), overlap_seconds=0)
                     else:
-                        with self.assertRaises(APIStatusError):
+                        with self.assertRaises(ProviderRefused):
                             transcribe_file(source, root / str(status), overlap_seconds=0)
                     self.assertEqual(create.call_count, expected)
+                    if status == 401:  # not left as an uncertain paid request
+                        transcribe_file(source, root / str(status), overlap_seconds=0)
+
+    def test_provider_refusals_are_distinguished_from_ambiguous_failures(self):
+        import httpx2 as httpx
+        from google.genai.errors import ClientError, ServerError
+        from openai import APIStatusError, APITimeoutError
+        from scribeflow import gemini_transcribe, openai_transcribe
+        request = httpx.Request("POST", "https://example.invalid")
+        for status, code, kind, expected in (
+                (429, "credit_balance_exhausted", "insufficient_quota", "credits_exhausted"),
+                (429, "project_spend_limit_exceeded", "insufficient_quota", "spend_limit"),
+                (429, "insufficient_quota", "insufficient_quota", "spend_limit"),
+                (429, "rate_limit_exceeded", "requests", "rate_limited"),
+                (401, "invalid_api_key", "invalid_request_error", "access_denied"),
+                (400, None, "invalid_request_error", None), (500, None, "server_error", None)):
+            with self.subTest(status=status, code=code):
+                exc = APIStatusError("x", response=httpx.Response(status, request=request), body={"code": code, "type": kind})
+                self.assertEqual(openai_transcribe.refusal_reason(exc), expected)
+        self.assertIsNone(openai_transcribe.refusal_reason(APITimeoutError(request=request)))
+        self.assertEqual(gemini_transcribe.refusal_reason(ClientError(429, {})), "rate_limited")
+        self.assertEqual(gemini_transcribe.refusal_reason(ClientError(403, {})), "access_denied")
+        self.assertIsNone(gemini_transcribe.refusal_reason(ClientError(400, {})))
+        self.assertIsNone(gemini_transcribe.refusal_reason(ServerError(503, {})))
 
     def test_auto_language_omits_api_language_hint(self):
         with tempfile.TemporaryDirectory() as folder:

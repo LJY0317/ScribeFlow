@@ -10,8 +10,8 @@ from pathlib import Path
 from .cloud_run import normalize_output_format, normalize_transcription_model, normalize_transcription_detail, transcription_variant
 from .drive_mcp import DriveApprovalChallenge, DriveApprovalRequired, DriveMCP, DriveMCPError, is_google_doc, quote_query
 from .drive_history import can_upgrade_record, find_moved_matches, read_candidate as _read_candidate, record_format, transcript_title
-from .engine import SUPPORTED_SUFFIXES
-from .models import configured_model, model_spec
+from .engine import SUPPORTED_SUFFIXES, alternative_model
+from .models import ProviderRefused, ProvidersUnavailable, configured_model, model_spec, refusal_records
 from .media import MediaError, Origin, extract_audio
 from .linked_drive import can_add_to_folder
 from .pipeline import transcribe
@@ -222,8 +222,13 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
                      output_format: str = "txt", replace_existing: bool = False,
                      transcript_file_id: str = "", output_name: str | None = None,
                      elicitation_handler=None, binary_transfer=None, publish_callback=None,
-                     before_inference=None, authorization_check=None, model: str | None = None, detail: str = "plain", reuse_only: bool = False, **hints) -> dict:
-    """One official Google MCP workflow for local and remote transcription."""
+                     before_inference=None, inference_refused=None, authorization_check=None, model: str | None = None,
+                     detail: str = "plain", reuse_only: bool = False, refusals: tuple[ProviderRefused, ...] = (), **hints) -> dict:
+    """One official Google MCP workflow for local and remote transcription.
+
+    A provider that refuses the request (credits, limits, access) is replaced by
+    another configured one. Ambiguous failures never are: they may have been charged.
+    """
     output_format = normalize_output_format(output_format)
     if type(reuse_only) is not bool or (reuse_only and (replace_existing or transcript_file_id)):
         raise ValueError("Reuse-only requests cannot replace transcripts")
@@ -358,16 +363,43 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
         audio.unlink()
         audio = extracted[0]
 
-    if authorization_check is not None:
-        authorization_check()
-    if before_inference is not None:
-        before_inference(output_format)
-    result = transcribe(str(audio), output_format=output_format, source_filename=name,
-                        source_drive_file_id=file_id,
-                        retain_chunks=False, **({"origin": origin} if origin else {}),
-                        **({"before_request": authorization_check} if authorization_check is not None else {}),
-                        **({"model": model} if model != configured_model() else {}),
-                        **({"detail": detail} if detail != "plain" else {}), **hints)
+    requested_model, refused = model, list(refusals)
+    while True:
+        if authorization_check is not None:
+            authorization_check()
+        if before_inference is not None:
+            before_inference(output_format)
+        try:
+            result = transcribe(str(audio), output_format=output_format, source_filename=name,
+                                source_drive_file_id=file_id,
+                                retain_chunks=False, **({"origin": origin} if origin else {}),
+                                **({"before_request": authorization_check} if authorization_check is not None else {}),
+                                **({"model": model} if model != configured_model() else {}),
+                                **({"detail": detail} if detail != "plain" else {}), **hints)
+            break
+        except ProviderRefused as exc:
+            refused.append(exc)
+            if inference_refused is not None:
+                inference_refused()
+            model = alternative_model(refused, detail)
+            if model is None:
+                raise ProvidersUnavailable(refused) from exc
+        if hints.get("prompt") and not model_spec(model).context_prompt:
+            hints["prompt"] = ""
+        if spec.separate_output and not replace_existing and not output_name:
+            # The requested model's own file name would be wrong here. Follow the
+            # ordinary path instead, which also reuses an existing ordinary transcript.
+            audio.unlink()
+            workspace = private / "alternative"
+            workspace.mkdir()
+            result = transcribe_drive(
+                credential, file_id, workspace, output_format=output_format, elicitation_handler=elicitation_handler,
+                binary_transfer=binary_transfer, publish_callback=publish_callback, before_inference=before_inference,
+                inference_refused=inference_refused, authorization_check=authorization_check,
+                model=model, detail=detail, refusals=tuple(refused), **hints)
+            return {"provider_refusals": refusal_records(refused), **result, "requested_model": requested_model}
+        # Otherwise keep the chosen destination: a later ordinary request then
+        # reuses this transcript instead of creating a second one.
     if not result.get("ok"):
         return result
     if authorization_check is not None:
@@ -379,6 +411,7 @@ def transcribe_drive(credential, file_id: str, private: Path, *,
         data=data, output_format=output_format, model=result.get("model"),
         previous_model=previous_model, replace_existing=replace_existing,
     )
-    if publish_callback is not None:
-        return publish_callback(drive, draft)
-    return publish_prepared(drive, draft)
+    result = publish_callback(drive, draft) if publish_callback is not None else publish_prepared(drive, draft)
+    if refused:
+        result = {**result, "requested_model": requested_model, "provider_refusals": refusal_records(refused)}
+    return result

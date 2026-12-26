@@ -6,6 +6,10 @@ from .credentials import get_api_key
 from .provenance import provider_observations
 
 
+def is_configured() -> bool:
+    return bool(get_api_key())
+
+
 def create_client():
     from openai import OpenAI
     key = get_api_key()
@@ -35,6 +39,19 @@ def transcribe_chunk(client, audio: Path, *, model: str, language: str, keywords
         d.get("code") if isinstance(d, dict) else getattr(d, "code", None)
         for d in getattr(response, "languages", None) or ()
     ]
+
+
+def refusal_reason(exc: Exception) -> str | None:
+    """https://developers.openai.com/api/docs/guides/error-codes"""
+    from openai import APIStatusError
+    if not isinstance(exc, APIStatusError):
+        return None
+    if exc.status_code == 429:
+        if exc.code == "credit_balance_exhausted":
+            return "credits_exhausted"
+        billing = exc.type == "insufficient_quota" or (exc.code or "").endswith(("spend_limit_exceeded", "usage_limit_exceeded"))
+        return "spend_limit" if billing else "rate_limited"
+    return "access_denied" if exc.status_code in (401, 402, 403) else None
 
 
 def confirmed_split_reason(exc: Exception, duration: float) -> str | None:

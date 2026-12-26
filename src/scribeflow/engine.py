@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from . import gemini_transcribe, openai_transcribe
 from .cloud_run import normalize_transcription_model, normalize_transcription_detail
-from .models import configured_model, model_spec, model_limits
+from .models import MODELS, ProviderRefused, configured_model, model_spec, model_limits
 from .media import VIDEO_SUFFIXES, Origin
 from .provenance import build_revision
 from . import __version__
@@ -41,6 +41,13 @@ def auto_chunk_seconds(
 
 # Static adapters; no plugin loader or provider discovery at runtime.
 _ADAPTERS = {"OpenAI": openai_transcribe, "Google": gemini_transcribe}
+
+
+def alternative_model(refused: list[ProviderRefused], detail: str) -> str | None:
+    """A configured model of a provider that has not refused, able to produce the same detail."""
+    tried = {item.provider for item in refused}
+    return next((model for model, spec in MODELS.items() if spec.provider not in tried
+                 and detail in spec.details and _ADAPTERS[spec.provider].is_configured()), None)
 
 
 MAX_FALLBACK_DEPTH = 2
@@ -496,6 +503,11 @@ def transcribe_file(
                     prompt=prompt, detail=detail, chunk_index=chunk.index, observations=observations,
                 )
             except Exception as exc:
+                if refusal := adapter.refusal_reason(exc):
+                    # Nothing was processed, so a later attempt may safely send this range again.
+                    del journal[name]
+                    write_text_atomic(journal_path, json.dumps(journal, ensure_ascii=False, indent=2))
+                    raise ProviderRefused(model_spec(model).provider, refusal) from exc
                 reason = adapter.confirmed_split_reason(exc, chunk.duration)
                 # Advanced speaker/word offsets remain segment-local. Keep
                 # their conservative limits and do not silently degrade them.

@@ -17,7 +17,7 @@ from .drive_transcription import DriveTranscriptionError, transcribe_drive
 from .drive_transfer import WorkspaceTransfer
 from .linked_drive import DriveCredential
 from .pipeline import NoSpeechDetectedError
-from .models import configured_model, model_spec
+from .models import ProvidersUnavailable, configured_model, model_spec
 from .gemini_transcribe import GeminiTranscriptionError
 from .cloud_grant import GrantCheckpoint, ConnectionRevoked, ConnectionCheckFailed, denial_key, valid_grant_key
 
@@ -77,7 +77,8 @@ def run_job() -> dict:
                     connection_grant=credential.connection_grant, authorization_check=authorization_check,
                 )
                 publication = {"publish_callback": lambda drive, draft: publish_with_checkpoint(store, execution, owner, drive, draft),
-                               "before_inference": lambda output_format: store.begin(execution, owner, output_format)}
+                               "before_inference": lambda output_format: store.begin(execution, owner, output_format),
+                               "inference_refused": lambda: store.discard_unused(execution, owner)}
             publication["authorization_check"] = authorization_check
             publication["binary_transfer"] = WorkspaceTransfer(
                 capacity_check=lambda size: check_source_capacity(private, size))
@@ -102,7 +103,7 @@ def _result_summary(result: dict) -> dict:
                "output_format": result.get("output_format") or os.environ.get("SCRIBEFLOW_OUTPUT_FORMAT", "txt")}
     if os.environ.get("SCRIBEFLOW_REUSE_ONLY") == "true":
         summary["reuse_only"] = True
-    for field in ("model", "requested_model", "detail", "upgrade_candidate_model", "previous_model", "error_code"):
+    for field in ("model", "requested_model", "detail", "upgrade_candidate_model", "previous_model", "error_code", "provider_refusals"):
         if result.get(field):
             summary[field] = result[field]
     file_id = result.get("transcript_file_id")
@@ -151,7 +152,7 @@ def main() -> int:
         result = run_job()
     except Exception as exc:
         # Return stable error codes, never raw exception messages or credentials.
-        if isinstance(exc, (DriveTranscriptionError, GeminiTranscriptionError)):
+        if isinstance(exc, (DriveTranscriptionError, GeminiTranscriptionError, ProvidersUnavailable)):
             code = exc.code
         elif isinstance(exc, NoSpeechDetectedError):
             code = "no_speech"
@@ -170,6 +171,8 @@ def main() -> int:
         else:
             code = type(exc).__name__
         result = {"ok": False, "status": "failed", "error_code": code}
+        if isinstance(exc, ProvidersUnavailable):
+            result["provider_refusals"] = exc.refusals
     summary = _result_summary(result)
     try:
         _publish_result(summary, connection)

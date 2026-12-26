@@ -214,6 +214,72 @@ class DriveTranscriptionTests(unittest.TestCase):
         self.update_transcript.assert_called_once_with(self.target, self.new_text, "text/markdown")
         self.create_transcript.assert_not_called()
 
+    def refusing(self, *providers):
+        """Engine double: the named providers refuse, any other transcribes."""
+        from scribeflow.models import ProviderRefused, model_spec
+        self.used = []
+
+        def engine(source, output_format, model="gpt-transcribe", **kwargs):
+            self.used.append((model, kwargs.get("prompt")))
+            provider = model_spec(model).provider
+            if provider in providers:
+                raise ProviderRefused(provider, "credits_exhausted")
+            self.new_text = stamp_transcript("New speech", self.sha, replace(
+                self.metadata, model_id=model, provider=provider)).encode()
+            return {**self.fake_engine(source, output_format, **kwargs), "model": model}
+        self.transcribe.side_effect = engine
+        for adapter in ("openai_transcribe", "gemini_transcribe"):
+            p = patch(f"scribeflow.{adapter}.is_configured", return_value=True)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_refused_default_provider_switches_and_keeps_the_ordinary_name(self):
+        from unittest.mock import Mock
+        self.refusing("OpenAI")
+        begin, discard = Mock(), Mock()
+        result = self.run_drive(prompt="context", before_inference=begin, inference_refused=discard)
+        self.assertEqual(self.used, [("gpt-transcribe", "context"), ("gemini-3.5-transcribe", "")])
+        self.assertEqual((result["model"], result["requested_model"]), ("gemini-3.5-transcribe", "gpt-transcribe"))
+        self.assertEqual(result["provider_refusals"], [{"provider": "OpenAI", "reason": "credits_exhausted"}])
+        self.assertIn("sample.txt", str(self.create_transcript.call_args))
+        self.assertEqual((begin.call_count, discard.call_count), (2, 1))
+        # Once the first provider works again, no second transcript is made.
+        self.existing_model("gemini-3.5-transcribe")
+        self.assertEqual(self.run_drive()["status"], "skipped_existing")
+        self.assertEqual(len(self.used), 2)
+
+    def test_refused_gemini_switches_to_the_ordinary_transcript_and_reuses_one(self):
+        self.refusing("Google")
+        result = self.run_drive(model="gemini-3.5-transcribe")
+        self.assertEqual((result["model"], result["requested_model"]), ("gpt-transcribe", "gemini-3.5-transcribe"))
+        self.assertIn("sample.txt", str(self.create_transcript.call_args))
+        self.assertNotIn("gemini", str(self.create_transcript.call_args.args))
+
+    def test_refused_gemini_reuses_an_existing_ordinary_transcript(self):
+        self.refusing("Google")
+        self.existing_model("gpt-transcribe")
+        self.sibling_transcripts.side_effect = lambda drive, source, names: [self.target] if "sample.txt" in names else []
+        result = self.run_drive(model="gemini-3.5-transcribe")
+        self.assertEqual((result["status"], len(self.used)), ("skipped_existing", 1))
+        self.assertEqual(result["provider_refusals"], [{"provider": "Google", "reason": "credits_exhausted"}])
+        self.create_transcript.assert_not_called()
+
+    def test_all_providers_refusing_or_unsupported_detail_reports_every_reason(self):
+        from scribeflow.models import ProvidersUnavailable
+        self.refusing("OpenAI", "Google")
+        for options, providers in (({}, ["OpenAI", "Google"]), ({"model": "gemini-3.5-transcribe", "detail": "speakers"}, ["Google"])):
+            with self.subTest(options=options), self.assertRaises(ProvidersUnavailable) as caught:
+                self.run_drive(**options)
+            self.assertEqual([item["provider"] for item in caught.exception.refusals], providers)
+        self.create_transcript.assert_not_called()
+
+    def test_ambiguous_provider_failure_never_switches(self):
+        self.refusing()
+        self.transcribe.side_effect = TimeoutError("may have been charged")
+        with self.assertRaises(TimeoutError):
+            self.run_drive()
+        self.transcribe.assert_called_once()
+
     def test_legacy_body_requires_explicit_retranscription(self):
         self.existing_model("whisper-1", edited=True, legacy=True)
         self.assertEqual(self.run_drive()["status"], "skipped_existing")

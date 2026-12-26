@@ -54,6 +54,37 @@ MODELS = {
 }
 
 
+# Reasons a provider may give for rejecting a request before processing it.
+REFUSAL_REASONS = {
+    "credits_exhausted": "its prepaid credits are used up",
+    "spend_limit": "a spending or usage limit was reached",
+    "rate_limited": "its usage limit is refusing requests at the moment",
+    "access_denied": "its key, permission or billing was rejected",
+}
+
+
+class ProviderRefused(RuntimeError):
+    """The provider rejected a request without processing it; the audio was not charged."""
+
+    def __init__(self, provider: str, reason: str):
+        super().__init__(f"{provider}: {REFUSAL_REASONS[reason]}")
+        self.provider, self.reason = provider, reason
+
+
+class ProvidersUnavailable(RuntimeError):
+    """Every provider able to do this transcription refused it."""
+
+    code = "providers_unavailable"
+
+    def __init__(self, refusals: list[ProviderRefused]):
+        super().__init__("; ".join(map(str, refusals)))
+        self.refusals = refusal_records(refusals)
+
+
+def refusal_records(refusals: list[ProviderRefused]) -> list[dict]:
+    return [{"provider": item.provider, "reason": item.reason} for item in refusals]
+
+
 def configured_model() -> str:
     model = os.environ.get("SCRIBEFLOW_TRANSCRIPTION_MODEL", "").strip() or next(iter(MODELS), "")
     if model not in MODELS:

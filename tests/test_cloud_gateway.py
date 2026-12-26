@@ -31,6 +31,15 @@ class CloudGatewayTests(unittest.TestCase):
                            side_effect=lambda project: MemoryStore()):
                     return create_server()
 
+    def test_provider_refusals_are_explained_in_words(self):
+        from scribeflow.cloud_gateway import _explain_progress
+        refusals = [{"provider": "OpenAI", "reason": "credits_exhausted"}]
+        switched = _explain_progress({"status": "completed", "result": "created", "provider_refusals": refusals})["note"]
+        self.assertIn("OpenAI was unavailable because its prepaid credits are used up", switched)
+        self.assertIn("switched to another provider", switched)
+        failed = _explain_progress({"status": "failed", "error_code": "providers_unavailable", "provider_refusals": refusals})["note"]
+        self.assertIn("No transcript was made", failed)
+
     def test_tools_name_the_configured_provider(self):
         for model, provider in (("gpt-transcribe", "OpenAI"), ("gemini-3.5-transcribe", "Google")):
             tools = {tool.name: tool for tool in asyncio.run(self.server(SCRIBEFLOW_TRANSCRIPTION_MODEL=model).list_tools())}

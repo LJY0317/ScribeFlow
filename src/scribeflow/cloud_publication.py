@@ -155,6 +155,13 @@ class CloudPublicationStore:
         response.raise_for_status()
         self.authorization_check()
 
+    def discard_unused(self, execution: str, owner: str) -> None:
+        """Drop the marker after a confirmed refusal; no result can exist that a retry would pay for twice."""
+        document = self.claims.read_pending(execution)
+        if (document and document["fields"].get("owner", {}).get("stringValue") == owner
+                and pending_state(document, now=self.clock()) == "inference_started"):
+            self.claims.delete(self.claims._pending_key(execution), document)
+
     def stage(self, execution: str, owner: str, draft: PublicationDraft) -> dict:
         document = self.claims.read_pending(execution)
         if (not document or document["fields"].get("owner", {}).get("stringValue") != owner

@@ -30,6 +30,9 @@ class MemoryClaims(FirestoreJobClaims):
     def request(self, method, url, *, params=None, json, timeout):
         if method == "POST" and url == self.documents_url + ":commit":
             write, = json["writes"]
+            if "delete" in write:
+                del self.docs[write["delete"].rsplit("/", 1)[1]]
+                return self.response(200, {"writeResults": [{}]})
             key = write["update"]["name"].rsplit("/", 1)[1]
             if key not in self.docs or self.docs[key]["updateTime"] != write["currentDocument"]["updateTime"]:
                 return self.response(400, {"error": {"status": "FAILED_PRECONDITION"}})
@@ -128,6 +131,16 @@ class PublicationCheckpointTests(unittest.TestCase):
             self.assertEqual(result["status"], "publication_expired")
             self.assertNotIn("transcript_file_id", result)
             publish.assert_called_once()
+
+    def test_refused_inference_releases_only_its_own_unused_marker(self):
+        self.store.discard_unused(self.execution, "owner-b")
+        self.assertIsNotNone(self.claims.read_pending(self.execution))
+        self.store.discard_unused(self.execution, self.owner)
+        self.assertIsNone(self.claims.read_pending(self.execution))
+        self.store.begin(self.execution, self.owner, "txt")
+        self.store.stage(self.execution, self.owner, self.draft)
+        self.store.discard_unused(self.execution, self.owner)
+        self.assertIsNotNone(self.claims.read_pending(self.execution))
 
     def test_inference_marker_without_text_never_restarts_inference_or_writes(self):
         with patch("scribeflow.cloud_publication.publish_prepared") as publish:

@@ -151,6 +151,16 @@ class CloudWorkerTests(unittest.TestCase):
                 self.assertEqual(main(), 1)
             self.assertNotIn("API KEY SECRET", "".join(str(c) for c in stream.write.call_args_list))
 
+    def test_refusals_by_all_providers_reach_the_receipt(self):
+        from scribeflow.models import ProviderRefused, ProvidersUnavailable
+        error = ProvidersUnavailable([ProviderRefused("OpenAI", "credits_exhausted"), ProviderRefused("Google", "access_denied")])
+        with patch("scribeflow.cloud_worker.run_job", side_effect=error), \
+             patch("scribeflow.cloud_worker._publish_result") as publish:
+            self.assertEqual(main(), 1)
+        summary = publish.call_args.args[0]
+        self.assertEqual(summary["error_code"], "providers_unavailable")
+        self.assertEqual([item["reason"] for item in summary["provider_refusals"]], ["credits_exhausted", "access_denied"])
+
     def test_every_account_uses_its_connection_for_the_cli_transfer(self):
         from scribeflow.drive_mcp import DriveMCP, DriveMCPError
         credential = SimpleNamespace(access_token="synthetic")

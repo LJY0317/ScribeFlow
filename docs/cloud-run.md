@@ -243,6 +243,7 @@ python3 scripts/cloud-run-resources.py disconnect-all --apply --google-grant-rev
 | `google_mcp_error` | Drive 검색·정보·저장 실패 |
 | `cloud_scratch_capacity` | 임시 디스크 공간 부족 |
 | `no_audio_track` / `multiple_audio_tracks` | 음성이 없거나 음성 트랙이 여러 개인 영상 |
+| `providers_unavailable` | 사용할 수 있는 모든 전사 업체가 요청을 거절함. `provider_refusals`에서 업체별 이유를 확인하고 크레딧·한도·키·권한을 해결한 뒤 `retry=True`로 재시도 |
 | `unreadable_media` / `audio_extraction_failed` | 읽거나 음성을 꺼낼 수 없는 파일 |
 | 공유받은 폴더의 파일 검색 실패 | 연결한 Google 계정의 해당 파일 접근 권한 확인 |
 

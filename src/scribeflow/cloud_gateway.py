@@ -22,7 +22,7 @@ from .drive_history import list_transcriptions as list_drive_transcriptions
 from .drive_transcription import trash_transcripts
 from mcp.types import InputRequiredResult
 from .engine import SUPPORTED_SUFFIXES
-from .models import configured_model, capabilities, model_spec
+from .models import MODELS, REFUSAL_REASONS, configured_model, capabilities, model_spec
 from .linked_drive import (
     DRIVE_SCOPE,
     MIN_TOKEN_SECONDS,
@@ -62,8 +62,17 @@ _IN_PROGRESS = (
 
 
 def _explain_progress(result: dict) -> dict:
-    """Hosts may stop polling early; keep them from presenting that as a failure."""
-    return {**result, "note": _IN_PROGRESS} if result.get("status") in ("submitted", "running") else result
+    """Hosts may stop polling early or see only a code; give them words for the user."""
+    if result.get("status") in ("submitted", "running"):
+        return {**result, "note": _IN_PROGRESS}
+    if refusals := result.get("provider_refusals"):
+        reasons = "; ".join(f"{item['provider']} was unavailable because {REFUSAL_REASONS[item['reason']]}" for item in refusals)
+        outcome = ("No transcript was made. Say that whoever set up this ScribeFlow server should check the credits or billing there, "
+                   "and that the user can ask again afterwards; then use retry=True."
+                   if result.get("error_code") == "providers_unavailable"
+                   else "ScribeFlow switched to another provider automatically; the returned model shows which one.")
+        return {**result, "note": f"{reasons}. {outcome} Tell the user in plain everyday words."}
+    return result
 
 
 _TOO_LARGE = (
@@ -236,7 +245,9 @@ def create_server():
     )
     default_model = configured_model()
     agent_hints = _AGENT_HINTS + (f"The default model here is {default_model}: {model_spec(default_model).provider} receives the audio "
-                                  "unless another model is chosen. ")
+                                  "unless another model is chosen. "
+                                  "If that provider refuses, for example because its credits ran out, the server automatically uses "
+                                  f"another one it has set up ({', '.join(dict.fromkeys(spec.provider for spec in MODELS.values()))}); mention this when asking for approval. ")
 
     # Cloud Run scales to zero. The SDK's default process-local state key
     # would reject an approval returned after a cold start. Derive a distinct
